@@ -2,14 +2,14 @@
   "folium": 1,
   "id": "mod-market",
   "name": "模组市场",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "author": "飛.",
-  "description": "把官方模组市场（folium-compound.cielaniska.top）搬进 Folia：首页导航末尾多一个整页「模组市场」，打开就是官方站的全部模组，安装、更新都在应用里完成，不必再去浏览器下载、解压、手动拖进 mods。",
+  "description": "把官方模组市场（folium-compound.cielaniska.top）搬进 Folia：首页导航末尾提供整页「模组市场」，顶部固定自适应分类栏（已安装模组同步归入各分类），支持一键安装/更新/启停/卸载，以及批量卸载、批量停用/启用、批量更新与网格/列表视图切换。",
   "main": "main.cjs",
   "client": "client.mjs",
   "preview": "preview.png",
   "permissions": [
     "filesystem.data"
   ],
-  "folia": ">=0.7.22 <0.8.0"
+  "folia": ">=0.7.22"
 }
