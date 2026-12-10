@@ -1,16 +1,31 @@
 // client.mjs — 模组市场的渲染端。
 //
-// 主页导航末尾多一个整页「模组市场」：直接读官方市场的 catalog.json，把模组按卡片列出来，
-// 点「安装」就地完成「下载 → 校验 → 解压 → 装进 mods 目录 → 叫出启用确认」，不用再去浏览器。
-// 已装模组会拿 catalog 里的版本比一次，有新版就在卡片上标出来，支持单个更新与全部更新。
-//
-// 边界：
-//   · 下载与解压都不在这里。这里只发 rpc 让 Node 端把包下到缓存并核对 SHA-256，
-//     再把落盘路径交给宿主自己的 installModFromZip —— 它才是往 mods 目录写东西的那一个。
-//   · 启用同样不绕过：装完调宿主的 setModEnabled，弹的是宿主原生的确认窗口，
-//     签名、权限、内容摘要都由宿主自己核对，我们连读都不读。
+// 主页导航末尾提供整页「模组市场」：
+//   1. 顶部固定自适应分类栏（不随列表滚动）：把官方目录的全部分类固定在最上方一排，
+//      已安装模组同样归入各自所属分类，且在窗口较窄或分类拥挤时自动收纳到「更多 ▾」面板；
+//   2. 批量管理模式与单卡管理：支持勾选批量卸载、批量停用（取消启用）、批量启用、
+//      批量更新与批量安装，同时支持单卡快捷停用/启用/卸载与网格/列表视图切换；
+//   3. 安全边界不变：下载与 SHA-256 校验在 Node 端，安装、启用、停用与移入回收站卸载
+//      全部走 Folia 宿主自己的桥接接口，不绕过任何一次宿主原生安全确认。
 
 const CATALOG_ORIGIN = 'https://folium-compound.cielaniska.top';
+const SELF_MOD_ID = 'mod-market';
+const PREFS_STORAGE_KEY = 'folia-mod-market:prefs:v1';
+
+const FALLBACK_CATEGORIES = [
+    { id: 'visualizer', label: { 'zh-CN': '歌词动画', en: 'Lyric visualizers' } },
+    { id: 'lyrics', label: { 'zh-CN': '歌词显示', en: 'Lyrics display' } },
+    { id: 'playback', label: { 'zh-CN': '播放与队列', en: 'Playback & queue' } },
+    { id: 'audio', label: { 'zh-CN': '音效', en: 'Sound' } },
+    { id: 'interface', label: { 'zh-CN': '界面与交互', en: 'Interface' } },
+    { id: 'background', label: { 'zh-CN': '背景与壁纸', en: 'Backgrounds' } },
+    { id: 'system', label: { 'zh-CN': '系统集成', en: 'System integration' } },
+    { id: 'data', label: { 'zh-CN': '数据与统计', en: 'Data & stats' } },
+    { id: 'ai', label: { 'zh-CN': 'AI', en: 'AI tools' } },
+    { id: 'sample', label: { 'zh-CN': '开发样例', en: 'Samples' } },
+    { id: 'source', label: { 'zh-CN': '音源', en: 'Music sources' } },
+    { id: 'other', label: { 'zh-CN': '其他', en: 'Other' } },
+];
 
 const PERMISSION_TEXT = {
     'filesystem.data': { zh: '读写它自己的数据文件', en: 'Read and write its own data file' },
@@ -21,6 +36,13 @@ const PERMISSION_TEXT = {
     'render.export': { zh: '导出歌词视频', en: 'Export lyric videos' },
     'net.fetch': { zh: '访问网络', en: 'Access the network' },
     'net.embed': { zh: '嵌入外部网页', en: 'Embed external web pages' },
+    'theme.write': { zh: '覆盖或调整界面主题', en: 'Modify the UI theme' },
+    'visualizer.mode': { zh: '切换歌词动画模式', en: 'Switch lyric visualizer mode' },
+    'visualizer.background': { zh: '切换播放页背景类型', en: 'Switch player background type' },
+    'visualizer.tuning': { zh: '调整歌词动画样式参数', en: 'Adjust lyric visualizer tuning' },
+    'visualizer.renderQuality': { zh: '调整画布渲染质量', en: 'Adjust canvas render quality' },
+    'visualizer.beatEffects': { zh: '调整智能动感效果', en: 'Adjust beat effects' },
+    'visualizer.animationIntensity': { zh: '调整动画强度', en: 'Adjust animation intensity' },
     stageLayers: { zh: '在播放页上绘制图层', en: 'Draw layers on the player page' },
     'platform.netease.read': { zh: '读取网易云数据', en: 'Read NetEase data' },
     'platform.netease.write': { zh: '修改网易云数据', en: 'Write NetEase data' },
@@ -35,7 +57,7 @@ const EXPERIMENTAL_TEXT = {
     'remote.actions': { zh: '遥控窗口动作', en: 'Remote window actions' },
 };
 
-// 宿主 installModFromZip / 下载链路的错误码 → 一句人话。
+// 宿主 installModFromZip / uninstallMod / setModEnabled / 下载链路的错误码 → 一句人话。
 const ERROR_TEXT = {
     'install-not-zip': '这个地址给的不是 zip 包。',
     'install-too-large': '包太大了，超过宿主的 64MB 上限。',
@@ -49,6 +71,8 @@ const ERROR_TEXT = {
     'install-unsafe-path': '包里有越界路径，已拒绝安装。',
     'install-main-failed': '安装过程出错了。',
     'mod-system-disabled': '模组系统没有开启，先到设置里打开。',
+    'community-off': '社区模组总开关未开启，请先在「设置 → 模组」中开启。',
+    'mod-not-found': '找不到这个模组，可能已被移除。',
     'download-checksum-mismatch': '下载到的包与官方公布的 SHA-256 不符，已丢弃。',
     'download-timeout': '下载超时，检查一下网络或代理。',
     'download-empty': '下载到的是空文件，稍后重试。',
@@ -59,88 +83,185 @@ const ERROR_TEXT = {
     'catalog-not-json': '模组市场返回的内容看不懂。',
     'catalog-unexpected-format': '模组市场的格式变了，本模组可能该更新了。',
     'no-install-bridge': '当前 Folia 版本没有开放安装接口，请把 Folia 升到 0.7.22 以上。',
+    'no-uninstall-bridge': '当前 Folia 版本没有开放应用内卸载接口，请升级到 Folia 0.8+ 或手动打开模组目录删除。',
+    'uninstall-not-user-mod': '内置模组无法卸载，只能停用。',
+    'uninstall-declined': '已取消卸载。',
+    'uninstall-trash-failed': '移入回收站失败，可能有文件正被占用。',
     'no-bridge': '找不到 Folia 的模组接口，模组系统可能没有开启。',
-    'enable-declined': '已安装，但没有启用。',
+    'enable-declined': '已取消启用。',
 };
 
 const CSS = `
 .mm-root{
-  --mm-bg:transparent;
+  --mm-bg:#15151b;
   --mm-ink:#e9e9ef;
   --mm-muted:#8b8b97;
   --mm-line:color-mix(in srgb, var(--mm-ink) 12%, transparent);
   --mm-surface:color-mix(in srgb, var(--mm-ink) 5%, transparent);
   --mm-surface-2:color-mix(in srgb, var(--mm-ink) 9%, transparent);
-  --mm-panel:color-mix(in srgb, var(--mm-ink) 6%, var(--mm-bg));
+  --mm-panel:color-mix(in srgb, var(--mm-ink) 7%, var(--mm-bg));
   --mm-accent:#b6a1f0;
+  --mm-danger:#e2725b;
+  --mm-ok:#3fbf94;
+  --mm-warn:#e0a13a;
   position:relative;height:100%;min-height:0;display:flex;flex-direction:column;color:var(--mm-ink);
-  font-family:var(--mm-font,inherit);font-size:13px;line-height:1.5;
+  font-family:var(--mm-font,inherit);font-size:13px;line-height:1.5;overflow:hidden;
 }
 .mm-root *{box-sizing:border-box}
 .mm-root button{font:inherit;color:inherit;background:transparent;border:0;cursor:pointer}
-.mm-root button:disabled{cursor:default;opacity:.45}
-.mm-root input{font:inherit}
+.mm-root button:disabled{cursor:default;opacity:.42}
+.mm-root input,.mm-root select{font:inherit}
 .mm-root ::-webkit-scrollbar{width:8px;height:8px}
 .mm-root ::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--mm-ink) 18%,transparent);border-radius:4px}
 
-.mm-head{display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px 14px;padding:2px 0 12px;flex:none}
-.mm-title{font-size:19px;font-weight:700;letter-spacing:.01em;display:flex;align-items:center;gap:8px}
-.mm-title small{font-size:11.5px;font-weight:400;color:var(--mm-muted);letter-spacing:0}
-.mm-head-actions{margin-left:auto;display:flex;align-items:center;gap:8px}
-.mm-meta{flex:1 1 100%;display:flex;flex-wrap:wrap;gap:6px 12px;font-size:11px;color:var(--mm-muted);min-height:0}
+/* 顶部固定区（标题 + 固定分类栏 + 搜索工具栏 + 批量栏）全为 flex:none，永远不随卡片滚动 */
+.mm-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;padding:2px 0 8px;flex:none}
+.mm-title{font-size:18px;font-weight:700;letter-spacing:.01em;display:flex;align-items:baseline;gap:8px;min-width:0}
+.mm-title small{font-size:11.5px;font-weight:400;color:var(--mm-muted);letter-spacing:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mm-head-actions{margin-left:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.mm-meta{flex:1 1 100%;display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;font-size:11px;color:var(--mm-muted);min-height:0}
 .mm-meta a{color:inherit;text-decoration:none;border-bottom:1px dotted var(--mm-line);cursor:pointer}
 .mm-meta a:hover{color:var(--mm-ink)}
 
-.mm-btn{display:inline-flex;align-items:center;gap:5px;border-radius:9px;padding:6px 12px;font-size:12px;
-  border:1px solid var(--mm-line);background:var(--mm-surface);transition:background .14s,border-color .14s,transform .14s;white-space:nowrap}
+.mm-seg{display:inline-flex;align-items:center;padding:2px;border-radius:9px;border:1px solid var(--mm-line);background:var(--mm-surface);gap:2px}
+.mm-seg button{display:inline-flex;align-items:center;justify-content:center;width:26px;height:24px;border-radius:7px;color:var(--mm-muted);transition:background .14s,color .14s}
+.mm-seg button:hover{color:var(--mm-ink)}
+.mm-seg button.is-on{background:color-mix(in srgb,var(--mm-accent) 24%,transparent);color:var(--mm-ink)}
+
+.mm-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;border-radius:9px;padding:6px 12px;font-size:12px;
+  border:1px solid var(--mm-line);background:var(--mm-surface);transition:background .14s,border-color .14s,color .14s,transform .14s;white-space:nowrap}
 .mm-btn:hover:not(:disabled){background:var(--mm-surface-2);border-color:color-mix(in srgb,var(--mm-ink) 24%,transparent)}
 .mm-btn.is-primary{background:var(--mm-accent);border-color:transparent;color:#12101a;font-weight:600}
 .mm-btn.is-primary:hover:not(:disabled){filter:brightness(1.06)}
-.mm-btn.is-ghost{background:transparent}
-.mm-btn.is-outline{background:var(--mm-surface-2);border-color:color-mix(in srgb,var(--mm-ink) 26%,transparent)}
+.mm-btn.is-active{background:color-mix(in srgb,var(--mm-accent) 22%,transparent);border-color:color-mix(in srgb,var(--mm-accent) 50%,transparent);color:var(--mm-ink);font-weight:600}
+.mm-btn.is-ghost{background:transparent;border-color:transparent}
+.mm-btn.is-ghost:hover:not(:disabled){background:var(--mm-surface);border-color:var(--mm-line)}
+.mm-btn.is-outline{background:var(--mm-surface-2);border-color:color-mix(in srgb,var(--mm-ink) 24%,transparent)}
+.mm-btn.is-danger{background:color-mix(in srgb,var(--mm-danger) 16%,transparent);border-color:color-mix(in srgb,var(--mm-danger) 42%,transparent);color:color-mix(in srgb,var(--mm-danger) 82%,var(--mm-ink))}
+.mm-btn.is-danger:hover:not(:disabled){background:color-mix(in srgb,var(--mm-danger) 28%,transparent);border-color:color-mix(in srgb,var(--mm-danger) 64%,transparent);color:color-mix(in srgb,var(--mm-danger) 68%,var(--mm-ink))}
+.mm-btn.is-danger-solid{background:var(--mm-danger);border-color:transparent;color:#fff;font-weight:600}
+.mm-btn.is-danger-solid:hover:not(:disabled){filter:brightness(1.08)}
 .mm-btn.is-small{padding:4px 9px;font-size:11.5px;border-radius:7px}
-.mm-btn.is-icon{padding:6px;border-radius:9px}
+.mm-btn.is-icon{padding:4px 6px;border-radius:7px;min-width:26px;height:26px}
+.mm-btn.is-icon-danger{color:var(--mm-muted);border-color:transparent;background:transparent}
+.mm-btn.is-icon-danger:hover:not(:disabled){color:color-mix(in srgb,var(--mm-danger) 85%,var(--mm-ink));background:color-mix(in srgb,var(--mm-danger) 18%,transparent);border-color:color-mix(in srgb,var(--mm-danger) 36%,transparent)}
 
-.mm-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:0 0 12px;flex:none}
-.mm-search{position:relative;flex:1 1 200px;min-width:150px}
-.mm-search input{width:100%;padding:7px 10px 7px 30px;border-radius:9px;border:1px solid var(--mm-line);
+/* 顶部固定分类栏：单排不动，溢出自动收纳到右侧「更多 +N ▾」悬浮面板，永不拥挤换行 */
+.mm-catbar{position:relative;z-index:20;flex:none;display:flex;align-items:center;gap:6px;
+  padding:6px 0 9px;margin-bottom:8px;border-bottom:1px solid var(--mm-line)}
+.mm-catbar-track{display:flex;align-items:center;flex-wrap:nowrap;gap:5px;flex:1 1 auto;min-width:0;overflow:hidden}
+.mm-cat-pill{flex:none;display:inline-flex;align-items:center;gap:5px;height:30px;padding:0 11px;border-radius:999px;
+  font-size:12px;border:1px solid var(--mm-line);background:var(--mm-surface);color:var(--mm-muted);
+  transition:background .14s,border-color .14s,color .14s,opacity .14s;white-space:nowrap}
+.mm-cat-pill[hidden]{display:none}
+.mm-cat-pill:hover{color:var(--mm-ink);background:var(--mm-surface-2);border-color:color-mix(in srgb,var(--mm-ink) 22%,transparent)}
+.mm-cat-pill.is-on{background:color-mix(in srgb,var(--mm-accent) 24%,transparent);
+  border-color:color-mix(in srgb,var(--mm-accent) 52%,transparent);color:var(--mm-ink);font-weight:600}
+.mm-cat-pill.is-zero:not(.is-on){opacity:.46}
+.mm-cat-dot{width:5px;height:5px;border-radius:50%;background:var(--mm-ok);flex:none;opacity:.9}
+.mm-cat-cnt{font-size:10.5px;line-height:1.4;padding:0 5px;border-radius:999px;
+  background:color-mix(in srgb,var(--mm-ink) 10%,transparent);color:inherit;font-weight:500}
+.mm-cat-pill.is-on .mm-cat-cnt{background:color-mix(in srgb,var(--mm-accent) 32%,transparent)}
+
+.mm-cat-more{flex:none;display:inline-flex;align-items:center;gap:4px;height:30px;padding:0 10px;border-radius:999px;
+  font-size:12px;border:1px solid color-mix(in srgb,var(--mm-ink) 18%,transparent);background:var(--mm-surface-2);
+  color:var(--mm-ink);white-space:nowrap;transition:background .14s,border-color .14s}
+.mm-cat-more[hidden]{display:none}
+.mm-cat-more:hover,.mm-cat-more.is-open{border-color:color-mix(in srgb,var(--mm-accent) 52%,transparent);
+  background:color-mix(in srgb,var(--mm-accent) 18%,transparent)}
+.mm-cat-more svg{transition:transform .16s ease}
+.mm-cat-more.is-open svg{transform:rotate(180deg)}
+
+.mm-cat-pop{position:absolute;right:0;top:calc(100% + 4px);width:min(440px,100%);
+  background:color-mix(in srgb,var(--mm-bg) 88%, var(--mm-ink) 12%);
+  backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+  border:1px solid color-mix(in srgb,var(--mm-ink) 18%,transparent);border-radius:14px;
+  box-shadow:0 16px 44px rgba(0,0,0,.48);padding:10px;z-index:35;display:flex;flex-direction:column;gap:8px}
+.mm-cat-pop[hidden]{display:none}
+.mm-cat-pop-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 2px;font-size:11.5px;color:var(--mm-muted)}
+.mm-cat-pop-toggle{font-size:11px;color:var(--mm-accent);padding:2px 6px;border-radius:6px}
+.mm-cat-pop-toggle:hover{background:color-mix(in srgb,var(--mm-accent) 16%,transparent)}
+.mm-cat-pop-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;max-height:280px;overflow-y:auto}
+.mm-cat-pop-item{display:flex;align-items:center;gap:6px;padding:7px 9px;border-radius:9px;text-align:left;
+  border:1px solid var(--mm-line);background:var(--mm-surface);color:var(--mm-ink);font-size:12px;
+  transition:background .12s,border-color .12s}
+.mm-cat-pop-item:hover{background:var(--mm-surface-2);border-color:color-mix(in srgb,var(--mm-ink) 24%,transparent)}
+.mm-cat-pop-item.is-on{background:color-mix(in srgb,var(--mm-accent) 22%,transparent);
+  border-color:color-mix(in srgb,var(--mm-accent) 52%,transparent);font-weight:600}
+.mm-cat-pop-item.is-zero:not(.is-on){opacity:.48}
+.mm-cat-pop-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mm-cat-pop-inst{font-size:10px;padding:1px 6px;border-radius:999px;white-space:nowrap;
+  background:color-mix(in srgb,var(--mm-ok) 20%,transparent);color:var(--mm-ok);border:1px solid color-mix(in srgb,var(--mm-ok) 34%,transparent)}
+.mm-cat-pop-cnt{font-size:11px;color:var(--mm-muted);flex:none}
+
+/* 搜索与状态筛选工具栏 */
+.mm-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:7px;padding:0 0 10px;flex:none}
+.mm-search{position:relative;flex:1 1 190px;min-width:150px}
+.mm-search input{width:100%;height:32px;padding:0 28px 0 30px;border-radius:9px;border:1px solid var(--mm-line);
   background:var(--mm-surface);color:var(--mm-ink);outline:none;font-size:12.5px}
 .mm-search input:focus{border-color:color-mix(in srgb,var(--mm-accent) 60%,var(--mm-line))}
-.mm-search svg{position:absolute;left:9px;top:50%;transform:translateY(-50%);opacity:.45;pointer-events:none}
-.mm-chips{display:flex;flex-wrap:wrap;gap:4px}
-.mm-chip{border-radius:999px;padding:5px 11px;font-size:11.5px;border:1px solid transparent;
-  background:var(--mm-surface);color:var(--mm-muted)}
-.mm-chip:hover{color:var(--mm-ink)}
-.mm-chip.is-on{background:color-mix(in srgb,var(--mm-accent) 22%,transparent);color:var(--mm-ink);
-  border-color:color-mix(in srgb,var(--mm-accent) 45%,transparent);font-weight:600}
+.mm-search .mm-search-ico{position:absolute;left:9px;top:50%;transform:translateY(-50%);opacity:.48;pointer-events:none;display:flex}
+.mm-search-clear{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:20px;height:20px;border-radius:50%;
+  display:flex;align-items:center;justify-content:center;color:var(--mm-muted)}
+.mm-search-clear[hidden]{display:none}
+.mm-search-clear:hover{color:var(--mm-ink);background:var(--mm-surface-2)}
 
-.mm-banner{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 12px;padding:9px 12px;border-radius:10px;
+.mm-chips{display:flex;flex-wrap:wrap;gap:4px}
+.mm-chip{display:inline-flex;align-items:center;gap:4px;height:30px;border-radius:999px;padding:0 10px;font-size:11.5px;
+  border:1px solid transparent;background:var(--mm-surface);color:var(--mm-muted);white-space:nowrap;transition:background .14s,color .14s,border-color .14s}
+.mm-chip:hover{color:var(--mm-ink);background:var(--mm-surface-2)}
+.mm-chip.is-on{background:color-mix(in srgb,var(--mm-accent) 22%,transparent);color:var(--mm-ink);
+  border-color:color-mix(in srgb,var(--mm-accent) 46%,transparent);font-weight:600}
+.mm-chip b{font-weight:500;font-size:10.5px;opacity:.75}
+
+.mm-selects{display:flex;align-items:center;gap:5px;flex:none}
+.mm-select{height:30px;padding:0 8px;border-radius:8px;border:1px solid var(--mm-line);
+  background:var(--mm-surface);color:var(--mm-ink);font-size:11.5px;outline:none;cursor:pointer}
+.mm-select:hover,.mm-select:focus{border-color:color-mix(in srgb,var(--mm-accent) 52%,var(--mm-line))}
+.mm-select option{background:var(--mm-panel);color:var(--mm-ink)}
+
+/* 批量操作停靠栏（固定不随列表滚动） */
+.mm-batchbar{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 10px;padding:8px 11px;
+  border-radius:11px;background:color-mix(in srgb,var(--mm-accent) 12%,var(--mm-surface));
+  border:1px solid color-mix(in srgb,var(--mm-accent) 34%,transparent)}
+.mm-batchbar[hidden]{display:none}
+.mm-batch-left{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.mm-batch-count{font-size:12px;font-weight:650;padding:2px 8px;border-radius:999px;
+  background:color-mix(in srgb,var(--mm-accent) 24%,transparent);color:var(--mm-ink);white-space:nowrap}
+.mm-batch-right{margin-left:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.mm-batch-run{flex:1 1 100%;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.mm-batch-run-text{font-size:12px;color:var(--mm-ink);min-width:0;flex:1}
+.mm-batch-bar{width:140px;height:5px;border-radius:99px;background:color-mix(in srgb,var(--mm-ink) 14%,transparent);overflow:hidden;flex:none}
+.mm-batch-bar i{display:block;height:100%;background:var(--mm-accent);border-radius:99px;transition:width .2s ease}
+
+.mm-banner{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 10px;padding:8px 12px;border-radius:10px;
   background:color-mix(in srgb,var(--mm-accent) 14%,transparent);border:1px solid color-mix(in srgb,var(--mm-accent) 32%,transparent);font-size:12px}
 .mm-banner.is-warn{background:color-mix(in srgb,#e0a13a 14%,transparent);border-color:color-mix(in srgb,#e0a13a 36%,transparent)}
 .mm-banner .mm-btn{margin-left:auto}
 
-/* 原生滚动条整个关掉（width:0），换成一条绝对定位的浮层滑块：
-   它不参与布局，出现和消失都不占宽度，滚动条再也不可能把内容挤一下。
-   之前两轮一直盯着 scrollbar-gutter，本质上还是在赌实现细节，这次直接不赌了。 */
+/* 独立滚动区域 + 浮层滚动条 */
 .mm-body-wrap{flex:1;min-height:0;position:relative;display:flex}
 .mm-body{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;
   scrollbar-width:none;-ms-overflow-style:none;
   padding:0 2px calc(var(--mm-safe-bottom, 0px) + 26px)}
 .mm-body::-webkit-scrollbar{width:0;height:0}
-.mm-root.is-sheet-open .mm-body{pointer-events:none}
+.mm-root.is-sheet-open .mm-body,.mm-root.is-confirm-open .mm-body{pointer-events:none}
 .mm-sb{position:absolute;top:2px;bottom:2px;right:1px;width:9px;z-index:6;pointer-events:none;
   opacity:0;transition:opacity .24s ease}
 .mm-sb.is-on{opacity:1}
 .mm-sb i{position:absolute;left:2px;right:2px;border-radius:99px;
   background:color-mix(in srgb,var(--mm-ink) 26%,transparent);will-change:transform}
-.mm-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(248px,1fr));gap:12px}
 
-.mm-card{display:flex;flex-direction:column;border-radius:13px;overflow:hidden;border:1px solid var(--mm-line);
-  background:var(--mm-surface);transition:border-color .16s,transform .16s,background .16s}
+/* 网格视图 */
+.mm-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(248px,1fr));gap:12px}
+.mm-card{position:relative;display:flex;flex-direction:column;border-radius:13px;overflow:hidden;border:1px solid var(--mm-line);
+  background:var(--mm-surface);transition:border-color .16s,transform .16s,background .16s,box-shadow .16s;cursor:pointer}
 .mm-card:hover{border-color:color-mix(in srgb,var(--mm-ink) 26%,transparent);transform:translateY(-1px);
   background:color-mix(in srgb,var(--mm-ink) 7%,transparent)}
-.mm-thumb{position:relative;aspect-ratio:16/9;background:color-mix(in srgb,var(--mm-ink) 10%,transparent);overflow:hidden}
-/* 还没加载出来的封面：一道很淡的扫光，比纯灰块自然 */
+.mm-card.is-selected{border-color:color-mix(in srgb,var(--mm-accent) 78%,transparent);
+  background:color-mix(in srgb,var(--mm-accent) 12%,var(--mm-surface));
+  box-shadow:0 0 0 1px color-mix(in srgb,var(--mm-accent) 42%,transparent)}
+.mm-thumb{position:relative;aspect-ratio:16/9;background:color-mix(in srgb,var(--mm-ink) 10%,transparent);overflow:hidden;flex:none}
 .mm-thumb.is-pending::after{content:'';position:absolute;inset:0;pointer-events:none;
   background:linear-gradient(100deg,transparent 18%,rgba(255,255,255,.07) 42%,transparent 66%);
   background-size:220% 100%;animation:mmShimmer 1.5s linear infinite}
@@ -148,39 +269,66 @@ const CSS = `
 .mm-thumb img{width:100%;height:100%;object-fit:cover;display:block;opacity:0;transition:opacity .34s ease}
 .mm-thumb img.is-ready{opacity:1}
 .mm-thumb .mm-ph{width:100%;height:100%;display:flex;align-items:center;justify-content:center;
-  font-size:26px;font-weight:700;opacity:.28;letter-spacing:.04em}
+  font-size:24px;font-weight:700;opacity:.28;letter-spacing:.04em}
 .mm-card-badges{position:absolute;left:8px;top:8px;display:flex;gap:4px;flex-wrap:wrap;max-width:calc(100% - 16px)}
-.mm-tag{font-size:10px;line-height:1.6;padding:0 7px;border-radius:999px;background:rgba(10,10,14,.62);color:#f2f2f7;
+.mm-root.is-batch .mm-card-badges{max-width:calc(100% - 46px)}
+.mm-tag{font-size:10px;line-height:1.6;padding:0 7px;border-radius:999px;background:rgba(10,10,14,.64);color:#f2f2f7;
   backdrop-filter:blur(6px);border:1px solid rgba(255,255,255,.14);white-space:nowrap}
-.mm-tag.is-official{background:rgba(88,64,168,.72);border-color:rgba(180,160,255,.5)}
-.mm-tag.is-beta{background:rgba(150,102,20,.72);border-color:rgba(240,190,110,.5)}
-.mm-tag.is-update{background:rgba(20,120,90,.78);border-color:rgba(120,230,190,.5)}
-.mm-tag.is-installed{background:rgba(20,20,26,.72)}
+.mm-tag.is-official{background:rgba(88,64,168,.76);border-color:rgba(180,160,255,.5)}
+.mm-tag.is-beta{background:rgba(150,102,20,.76);border-color:rgba(240,190,110,.5)}
+.mm-tag.is-update{background:rgba(20,120,90,.82);border-color:rgba(120,230,190,.55)}
+.mm-tag.is-enabled{background:rgba(24,116,86,.78);border-color:rgba(120,230,190,.42)}
+.mm-tag.is-disabled{background:rgba(116,84,26,.72);border-color:rgba(240,190,110,.38)}
+.mm-tag.is-cat{background:rgba(18,18,26,.68);border-color:rgba(255,255,255,.16);color:#dadce6}
 
-.mm-card-main{padding:10px 11px 0;display:flex;flex-direction:column;gap:4px;min-width:0}
-.mm-card-name{font-size:13.5px;font-weight:650;line-height:1.35;display:flex;align-items:baseline;gap:6px}
+.mm-check{position:absolute;right:8px;top:8px;z-index:4;width:22px;height:22px;border-radius:7px;
+  display:flex;align-items:center;justify-content:center;background:rgba(10,10,16,.66);
+  border:1.5px solid rgba(255,255,255,.45);color:transparent;backdrop-filter:blur(6px);
+  transition:background .14s,border-color .14s,color .14s,transform .12s}
+.mm-card.is-selected .mm-check{background:var(--mm-accent);border-color:var(--mm-accent);color:#12101a;transform:scale(1.04)}
+.mm-check-self{position:absolute;right:8px;top:8px;z-index:4;font-size:10px;padding:1px 7px;border-radius:999px;
+  background:rgba(12,12,18,.74);border:1px solid rgba(255,255,255,.22);color:#d0d0dc;backdrop-filter:blur(6px)}
+
+.mm-card-main{padding:10px 11px 0;display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}
+.mm-card-name{font-size:13.5px;font-weight:650;line-height:1.35;display:flex;align-items:baseline;gap:6px;min-width:0}
+.mm-card-name-txt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mm-card-name span.mm-ver{font-size:10.5px;font-weight:400;color:var(--mm-muted);flex:none}
 .mm-card-by{font-size:11px;color:var(--mm-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mm-card-desc{font-size:11.5px;line-height:1.62;color:color-mix(in srgb,var(--mm-ink) 72%,transparent);
+.mm-card-desc{font-size:11.5px;line-height:1.6;color:color-mix(in srgb,var(--mm-ink) 72%,transparent);
   display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;white-space:pre-wrap;word-break:break-word;margin:2px 0 0}
-.mm-card-foot{display:flex;align-items:center;gap:6px;padding:9px 11px 11px;margin-top:auto}
-.mm-card-foot .mm-btn:first-child{margin-left:auto}
-.mm-perm-dot{font-size:10.5px;color:var(--mm-muted);display:inline-flex;align-items:center;gap:4px;min-width:0;overflow:hidden;
+.mm-card-foot{display:flex;align-items:center;gap:5px;padding:9px 11px 11px;margin-top:auto}
+.mm-card-foot-acts{margin-left:auto;display:flex;align-items:center;gap:5px;flex:none}
+.mm-perm-dot{font-size:10.5px;color:var(--mm-muted);display:inline-flex;align-items:center;gap:4px;min-width:0;flex:1;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
 
-.mm-progress{height:2px;border-radius:2px;background:color-mix(in srgb,var(--mm-ink) 12%,transparent);overflow:hidden;margin-top:8px}
+/* 紧凑列表视图（适合快速扫览分类与高效批量管理） */
+.mm-grid.is-list{display:flex;flex-direction:column;gap:6px}
+.mm-grid.is-list .mm-card{flex-direction:row;align-items:center;padding:8px 10px;gap:10px;border-radius:11px}
+.mm-grid.is-list .mm-card:hover{transform:none}
+.mm-grid.is-list .mm-thumb{width:76px;height:44px;aspect-ratio:auto;border-radius:8px}
+.mm-grid.is-list .mm-thumb .mm-card-badges{display:none}
+.mm-grid.is-list .mm-thumb .mm-ph{font-size:14px}
+.mm-grid.is-list .mm-check{position:static;flex:none;order:-2}
+.mm-grid.is-list .mm-check-self{position:static;flex:none;order:-2}
+.mm-grid.is-list .mm-card-main{padding:0;gap:2px}
+.mm-grid.is-list .mm-card-desc{-webkit-line-clamp:1;margin:0}
+.mm-grid.is-list .mm-card-foot{padding:0;margin-top:0;flex:none}
+.mm-grid.is-list .mm-perm-dot{display:none}
+.mm-list-badges{display:none;align-items:center;gap:4px;flex-wrap:wrap}
+.mm-grid.is-list .mm-list-badges{display:inline-flex}
+.mm-list-badges .mm-pill{font-size:10px;padding:0 6px;line-height:1.6}
+
+.mm-progress{height:2px;border-radius:2px;background:color-mix(in srgb,var(--mm-ink) 12%,transparent);overflow:hidden;margin-top:6px}
 .mm-progress i{display:block;height:100%;width:38%;border-radius:2px;background:var(--mm-accent);animation:mmSlide 1.1s ease-in-out infinite}
 @keyframes mmSlide{0%{transform:translateX(-100%)}100%{transform:translateX(320%)}}
-.mm-job{font-size:11px;color:var(--mm-muted);padding:0 11px 10px;display:flex;align-items:center;gap:6px}
-.mm-job.is-err{margin:6px 10px 2px;padding:6px 9px;border-radius:8px;line-height:1.55;white-space:normal;
+.mm-job{font-size:11px;color:var(--mm-muted);padding:0 11px 8px;display:flex;align-items:center;gap:6px}
+.mm-job.is-err{margin:4px 10px 2px;padding:6px 9px;border-radius:8px;line-height:1.5;white-space:normal;
   word-break:break-word;background:color-mix(in srgb,#e2725b 14%,transparent);
   border:1px solid color-mix(in srgb,#e2725b 34%,transparent);color:#e88d7d}
+.mm-grid.is-list .mm-job{padding:0;font-size:11px}
 
 /* ---------------------------------------------------------- 详情：底部卡片 */
 
-/* 详情做成手机那种从底部滑上来的卡片：只有上面两个角是圆的，贴住面板底边。
-   用 absolute 挂在 .mm-root 内部而不是 position:fixed —— 宿主外层可能有 transform，
-   fixed 会跑出视口；挂在面板里则永远贴着面板的底边。 */
 .mm-sheet-wrap{position:absolute;inset:0;z-index:40;display:flex;align-items:flex-end;justify-content:center;
   padding-top:10px;opacity:0;pointer-events:none;transition:opacity .18s ease}
 .mm-sheet-wrap[hidden]{display:none}
@@ -197,7 +345,6 @@ const CSS = `
   display:flex;align-items:center;justify-content:center;background:rgba(10,10,14,.55);backdrop-filter:blur(8px);
   border:1px solid rgba(255,255,255,.18);color:#fff;transition:background .14s,transform .14s}
 .mm-sheet-close:hover{background:rgba(10,10,14,.78);transform:scale(1.04)}
-/* 同理：详情滚动条也是常驻的，内容再多也不会把字挤窄 8px */
 .mm-sheet-scroll{flex:1;min-height:0;overflow-y:scroll;overflow-x:hidden;overscroll-behavior:contain;
   scrollbar-gutter:stable}
 
@@ -231,7 +378,6 @@ const CSS = `
   color:color-mix(in srgb,var(--mm-ink) 90%,transparent)}
 .mm-desc.is-clamp{display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden}
 .mm-expand{align-self:flex-start;font-size:12px;color:var(--mm-accent);padding:1px 0;display:inline-flex;align-items:center;gap:4px}
-/* 作者样式里的 display 会盖掉 UA 的 [hidden]{display:none}，不写这条 hidden 就是个摆设 */
 .mm-expand[hidden]{display:none}
 .mm-expand:hover{text-decoration:underline}
 
@@ -243,6 +389,8 @@ const CSS = `
 .mm-pill.is-official{background:color-mix(in srgb,var(--mm-accent) 26%,transparent);border-color:transparent;color:var(--mm-ink)}
 .mm-pill.is-beta{background:color-mix(in srgb,#e0a13a 30%,transparent);border-color:transparent;color:var(--mm-ink)}
 .mm-pill.is-update{background:color-mix(in srgb,#3fbf94 26%,transparent);border-color:transparent;color:var(--mm-ink)}
+.mm-pill.is-enabled{background:color-mix(in srgb,#3fbf94 20%,transparent);border-color:color-mix(in srgb,#3fbf94 36%,transparent);color:var(--mm-ok)}
+.mm-pill.is-disabled{background:color-mix(in srgb,#e0a13a 18%,transparent);border-color:color-mix(in srgb,#e0a13a 34%,transparent);color:var(--mm-warn)}
 .mm-kv{display:grid;grid-template-columns:76px 1fr;gap:5px 10px;font-size:11.5px;line-height:1.7}
 .mm-kv dt{color:var(--mm-muted)}
 .mm-kv dd{margin:0;word-break:break-word}
@@ -250,9 +398,29 @@ const CSS = `
 
 .mm-sheet-footer{flex:none;padding:10px 16px calc(12px + var(--mm-safe-bottom, 0px));
   border-top:1px solid var(--mm-line);background:var(--mm-panel)}
-.mm-sheet-footer .mm-btn{width:100%;justify-content:center;height:42px;border-radius:12px;font-size:13px;font-weight:600}
+.mm-sheet-footer-row{display:flex;align-items:center;gap:8px}
+.mm-sheet-footer-row .mm-btn{flex:1;justify-content:center;height:40px;border-radius:11px;font-size:13px;font-weight:600}
+.mm-sheet-footer-row .mm-btn.is-compact{flex:0 0 auto;padding:0 16px}
 .mm-sheet-footer .mm-err{font-size:11.5px;color:#e88d7d;line-height:1.55;margin-bottom:8px;padding:6px 9px;border-radius:8px;
   background:color-mix(in srgb,#e2725b 14%,transparent);border:1px solid color-mix(in srgb,#e2725b 32%,transparent)}
+
+/* 批量卸载二次确认弹窗 */
+.mm-confirm-wrap{position:absolute;inset:0;z-index:55;display:flex;align-items:center;justify-content:center;padding:18px;
+  opacity:0;pointer-events:none;transition:opacity .16s ease}
+.mm-confirm-wrap[hidden]{display:none}
+.mm-confirm-wrap.is-open{opacity:1;pointer-events:auto}
+.mm-confirm-backdrop{position:absolute;inset:0;background:rgba(6,6,10,.72);backdrop-filter:blur(4px)}
+.mm-confirm{position:relative;width:min(440px,100%);max-height:86%;display:flex;flex-direction:column;gap:12px;
+  padding:18px;border-radius:16px;background:var(--mm-panel);
+  border:1px solid color-mix(in srgb,var(--mm-ink) 18%,transparent);box-shadow:0 22px 60px rgba(0,0,0,.55)}
+.mm-confirm-head{display:flex;align-items:center;gap:10px;font-size:15px;font-weight:700}
+.mm-confirm-ico{width:34px;height:34px;border-radius:10px;display:flex;align-items:center;justify-content:center;flex:none;
+  background:color-mix(in srgb,var(--mm-danger) 18%,transparent);color:#f3a395;border:1px solid color-mix(in srgb,var(--mm-danger) 36%,transparent)}
+.mm-confirm-desc{font-size:12px;color:var(--mm-muted);line-height:1.7}
+.mm-confirm-list{display:flex;flex-wrap:wrap;gap:6px;max-height:180px;overflow-y:auto;padding:8px;border-radius:10px;
+  background:var(--mm-surface);border:1px solid var(--mm-line)}
+.mm-confirm-note{font-size:11.5px;color:var(--mm-warn);line-height:1.55}
+.mm-confirm-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:2px}
 
 /* 封面放大：盖住整张卡片 */
 .mm-lightbox{position:absolute;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;padding:18px;
@@ -274,7 +442,7 @@ const CSS = `
   pointer-events:none;white-space:nowrap;backdrop-filter:blur(8px)}
 .mm-lightbox .mm-ph{font-size:40px;opacity:.4}
 
-/* 加载失败：给一个能真的重试的卡片 */
+/* 加载失败与空态 */
 .mm-retry{max-width:400px;margin:44px auto;display:flex;flex-direction:column;align-items:center;gap:10px;text-align:center}
 .mm-retry-icon{width:46px;height:46px;border-radius:50%;display:flex;align-items:center;justify-content:center;
   background:color-mix(in srgb,#e0a13a 16%,transparent);color:#e0a13a;
@@ -291,10 +459,10 @@ const SVG_SEARCH =
     '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" ' +
     'stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></svg>';
 const SVG_REFRESH =
-    '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" ' +
+    '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" ' +
     'stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 3v6h-6"/></svg>';
 const SVG_CLOSE =
-    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" ' +
+    '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" ' +
     'stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>';
 const SVG_ZOOM =
     '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" ' +
@@ -312,9 +480,24 @@ const SVG_CHEVRON =
     '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" ' +
     'stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
 const SVG_WARN =
-    '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" ' +
+    '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" ' +
     'stroke-linecap="round" stroke-linejoin="round"><path d="M12 8v5"/><circle cx="12" cy="16.5" r=".6" fill="currentColor"/>' +
     '<path d="M10.3 3.9 2.6 17.2A1.9 1.9 0 0 0 4.3 20h15.4a1.9 1.9 0 0 0 1.7-2.8L13.7 3.9a1.9 1.9 0 0 0-3.4 0Z"/></svg>';
+const SVG_CHECK_BOX =
+    '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" ' +
+    'stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="m8 12 2.8 2.8L16.5 9"/></svg>';
+const SVG_CHECK =
+    '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.6" ' +
+    'stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
+const SVG_TRASH =
+    '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" ' +
+    'stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>';
+const SVG_GRID =
+    '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" ' +
+    'stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>';
+const SVG_LIST =
+    '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" ' +
+    'stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></svg>';
 
 export default function activate(folium) {
     if (!folium || folium.env?.context !== 'main') return undefined;
@@ -375,6 +558,23 @@ export default function activate(folium) {
         return raw || t('未知错误', 'Unknown error');
     };
 
+    const loadUiPrefs = () => {
+        try {
+            const raw = window.localStorage?.getItem?.(PREFS_STORAGE_KEY);
+            const parsed = raw ? JSON.parse(raw) : null;
+            return parsed && typeof parsed === 'object' ? parsed : {};
+        } catch (_) {
+            return {};
+        }
+    };
+
+    const saveUiPrefs = (patch) => {
+        try {
+            const current = loadUiPrefs();
+            window.localStorage?.setItem?.(PREFS_STORAGE_KEY, JSON.stringify({ ...current, ...patch }));
+        } catch (_) {}
+    };
+
     /* ------------------------------------------------------------- 设置项 */
 
     const L = (zh, en) => ({ 'zh-CN': zh, en });
@@ -385,8 +585,8 @@ export default function activate(folium) {
             id: 'prefs',
             label: L('模组市场', 'Mod market'),
             description: L(
-                '市场页在首页导航的末尾，也会在命令面板里出现「打开模组市场」。安装走宿主自己的安装器，装完仍要你在宿主的确认窗口里点头才会启用。',
-                'The market lives at the end of the home navigation. Installs go through the host installer, and enabling still asks for your confirmation.'
+                '市场页在首页导航末尾，顶部固定分类栏且已装模组也会出现在对应分类中，支持批量卸载、批量停用/启用与批量更新。',
+                'The market lives at the end of the home navigation with a pinned category bar (including installed mods) and batch manage actions.'
             ),
             settings: [
                 {
@@ -409,8 +609,8 @@ export default function activate(folium) {
                     defaultValue: false,
                     label: L('显示 Beta 模组', 'Show beta mods'),
                     description: L(
-                        'Beta 只过了安全审查，功能可能跑不起来，多数人用不上；过滤条里也能临时切换。',
-                        'Beta mods passed the security review only and may not work at all. The filter row can toggle them too.'
+                        'Beta 只过了安全审查，功能可能跑不起来，多数人用不上；来源筛选里也能随时切换。',
+                        'Beta mods passed the security review only and may not work at all. The origin filter can switch them too.'
                     ),
                 },
             ],
@@ -436,16 +636,29 @@ export default function activate(folium) {
 
     /* --------------------------------------------------------------- 状态 */
 
+    const initialPrefs = loadUiPrefs();
+
     const state = {
-        catalog: null, // { mods, fetchedAt, source, stale, error }
-        installed: new Map(), // id -> { version, name, directory }
-        host: new Map(), // id -> { enabled, status, signature }
+        catalog: null, // { mods, categories, fetchedAt, source, stale, error }
+        installed: new Map(), // id -> { version, name, author, description, category, kind, permissions, ... }
+        host: new Map(), // id -> { enabled, sourcesOff, sources, status, version, signature, tier, kind, uninstallable }
         loading: false,
         error: null,
         query: '',
-        filter: 'all', // all | official | community | beta | installed
-        detailId: null, // 打开着的那张详情卡片
-        expanded: new Set(), // 已经展开全文的模组 id
+        category: 'all', // 'all' | category.id
+        statusFilter: 'all', // all | installed | enabled | disabled | updates
+        originFilter: 'all', // all | official | community | beta | local
+        sort: ['installed', 'name', 'updated'].includes(initialPrefs.sort) ? initialPrefs.sort : 'installed',
+        view: initialPrefs.view === 'list' ? 'list' : 'grid',
+        batchMode: false,
+        selected: new Set(),
+        batchRun: null, // null | { kind, total, current, currentName, ok, skipped, failed, cancelled }
+        confirmUninstall: null, // null | { targets: row[], skippedSelf: boolean, skippedBuiltin: number }
+        catPopOpen: false,
+        catPopAll: false,
+        overflowCategoryIds: [],
+        detailId: null,
+        expanded: new Set(),
         jobs: new Map(), // id -> { phase, error }
         mounted: false,
     };
@@ -499,50 +712,111 @@ export default function activate(folium) {
         paint();
     };
 
-    /* ------------------------------------------------------------ 数据合并 */
+    /* ------------------------------------------------------------ 分类与数据合并 */
+
+    const categoriesList = () => {
+        const raw = state.catalog?.categories;
+        return Array.isArray(raw) && raw.length > 0 ? raw : FALLBACK_CATEGORIES;
+    };
+
+    const knownCategoryIds = () => new Set(categoriesList().map((entry) => entry.id));
+
+    const categoryLabel = (id) => {
+        if (id === 'all') return t('全部', 'All');
+        const found = categoriesList().find((entry) => entry.id === id);
+        if (!found) return id === 'other' ? t('其他', 'Other') : id;
+        return isZh() ? (found.label?.['zh-CN'] || found.id) : (found.label?.en || found.id);
+    };
+
+    const isHostModOn = (host) => Boolean(host && host.enabled === true && !host.sourcesOff);
 
     const rows = () => {
         const catalogMods = state.catalog?.mods ?? [];
+        const knownCats = knownCategoryIds();
+        const catalogIds = new Set();
+
         const list = catalogMods.map((mod) => {
+            catalogIds.add(mod.id);
             const installed = state.installed.get(mod.id) ?? null;
             const host = state.host.get(mod.id) ?? null;
             const installedVersion = installed?.version ?? host?.version ?? null;
-            const hasUpdate = Boolean(installedVersion) && compareVersion(mod.version, installedVersion) > 0;
+            const tier = host?.tier ?? (installed ? 'user' : null);
+            const builtin = tier === 'builtin' || host?.signature?.status === 'builtin';
+            const isInstalled = Boolean(installedVersion);
+            const hasUpdate = isInstalled && !builtin && compareVersion(mod.version, installedVersion) > 0;
+            const category = mod.category && knownCats.has(mod.category) ? mod.category : 'other';
+            const uninstallable = host && typeof host.uninstallable === 'boolean'
+                ? host.uninstallable
+                : Boolean(installed && !builtin);
+
             return {
                 ...mod,
+                category,
+                tags: Array.isArray(mod.tags) ? mod.tags : [],
                 installedVersion,
-                installed: Boolean(installedVersion),
-                enabled: host?.enabled === true,
+                installed: isInstalled,
+                enabled: isHostModOn(host),
+                builtin,
+                tier,
+                uninstallable,
+                isSelf: mod.id === SELF_MOD_ID,
                 status: host?.status ?? null,
                 signature: host?.signature ?? null,
                 hasUpdate,
+                localOnly: false,
             };
         });
 
-        // 装在本地但市场上没有的模组：也列出来，至少能点进目录看看。
+        // 装在本地但官方目录里没有的模组：同样归入对应分类（mod.json 声明 / 音源归 source / 默认 other），
+        // 确保已安装模组在每个分类里都能完整看到并参与批量管理。
         state.installed.forEach((installed, id) => {
-            if (catalogMods.some((mod) => mod.id === id)) return;
+            if (catalogIds.has(id)) return;
             const host = state.host.get(id) ?? null;
+            const tier = host?.tier ?? 'user';
+            const builtin = tier === 'builtin' || host?.signature?.status === 'builtin';
+            const kind = host?.kind || installed.kind || 'standard';
+            let category = 'other';
+            if (installed.category && knownCats.has(installed.category)) {
+                category = installed.category;
+            } else if (kind === 'source' && knownCats.has('source')) {
+                category = 'source';
+            }
+            const uninstallable = host && typeof host.uninstallable === 'boolean'
+                ? host.uninstallable
+                : !builtin;
+
             list.push({
                 id,
                 name: installed.name || id,
                 version: installed.version || '—',
                 author: installed.author || '',
-                description: t('这个模组不在官方市场里（本地安装或第三方来源），市场无法为它检查更新。', 'This mod is not in the official market, so updates cannot be checked.'),
+                description: installed.description || t(
+                    '这个模组不在官方市场里（本地安装或第三方来源），市场无法为它检查更新。',
+                    'This mod is not in the official market, so updates cannot be checked.'
+                ),
                 origin: 'local',
                 channel: 'release',
-                permissions: [],
-                experimental: [],
-                depends: [],
+                kind,
+                category,
+                tags: [],
+                addedAt: '',
+                updatedAt: '',
+                permissions: Array.isArray(installed.permissions) ? installed.permissions : [],
+                experimental: Array.isArray(installed.experimental) ? installed.experimental : [],
+                depends: Array.isArray(installed.depends) ? installed.depends : [],
                 owners: [],
-                source: '',
-                folia: null,
+                source: installed.repository || '',
+                folia: installed.folia || null,
                 preview: null,
                 page: null,
                 download: null,
                 installedVersion: installed.version || null,
                 installed: true,
-                enabled: host?.enabled === true,
+                enabled: isHostModOn(host),
+                builtin,
+                tier,
+                uninstallable,
+                isSelf: id === SELF_MOD_ID,
                 status: host?.status ?? null,
                 signature: host?.signature ?? null,
                 hasUpdate: false,
@@ -550,41 +824,85 @@ export default function activate(folium) {
             });
         });
 
-        return list.sort((left, right) => left.name.localeCompare(right.name, isZh() ? 'zh-Hans-CN' : 'en'));
+        const byName = (left, right) => left.name.localeCompare(right.name, isZh() ? 'zh-Hans-CN' : 'en');
+        const byUpdated = (left, right) => String(right.updatedAt || '').localeCompare(String(left.updatedAt || '')) || byName(left, right);
+        const installRank = (row) => {
+            if (!row.installed) return 3;
+            if (row.hasUpdate) return 0;
+            return row.enabled ? 1 : 2;
+        };
+
+        if (state.sort === 'name') {
+            return list.sort(byName);
+        }
+        if (state.sort === 'updated') {
+            return list.sort(byUpdated);
+        }
+        // 默认「已装优先」：每个分类里，已安装（可更新 → 已启用 → 已停用）固定排在最前面，未安装紧随其后。
+        return list.sort((left, right) => installRank(left) - installRank(right) || byName(left, right));
+    };
+
+    const searchTextOf = (row) =>
+        [
+            row.name,
+            row.id,
+            row.author,
+            row.description,
+            row.owners.join(' '),
+            row.category,
+            categoryLabel(row.category),
+            (row.tags ?? []).join(' '),
+        ]
+            .join(' ')
+            .toLowerCase();
+
+    // 不含分类维度的过滤判断：用于同时计算顶部每个分类胶囊上的准确计数。
+    const matchesBaseFilters = (row, settings, query) => {
+        if (state.statusFilter === 'installed' && !row.installed) return false;
+        if (state.statusFilter === 'enabled' && (!row.installed || !row.enabled)) return false;
+        if (state.statusFilter === 'disabled' && (!row.installed || row.enabled)) return false;
+        if (state.statusFilter === 'updates' && !row.hasUpdate) return false;
+
+        if (state.originFilter === 'official' && row.origin !== 'official') return false;
+        if (state.originFilter === 'community' && row.origin !== 'community') return false;
+        if (state.originFilter === 'beta' && row.channel !== 'beta') return false;
+        if (state.originFilter === 'local' && row.origin !== 'local') return false;
+
+        // 关闭 Beta 开关时：仅隐藏未安装的 Beta（已安装的始终保留可见，避免找不到已装模组）。
+        if (
+            !settings.betaChannel &&
+            state.originFilter !== 'beta' &&
+            state.statusFilter === 'all' &&
+            row.channel === 'beta' &&
+            !row.installed
+        ) {
+            return false;
+        }
+
+        if (query && !searchTextOf(row).includes(query)) return false;
+        return true;
+    };
+
+    const matchesAllFilters = (row, settings, query) => {
+        if (!matchesBaseFilters(row, settings, query)) return false;
+        if (state.category !== 'all' && row.category !== state.category) return false;
+        return true;
     };
 
     const visibleRows = () => {
         const settings = readSettings();
         const query = state.query.trim().toLowerCase();
-        return rows().filter((row) => {
-            if (state.filter === 'installed' && !row.installed) return false;
-            if (state.filter === 'official' && row.origin !== 'official') return false;
-            if (state.filter === 'community' && row.origin !== 'community') return false;
-            if (state.filter === 'beta' && row.channel !== 'beta') return false;
-            if (!settings.betaChannel && state.filter !== 'beta' && state.filter !== 'installed' && row.channel === 'beta') {
-                return false;
-            }
-            if (!query) return true;
-            return [row.name, row.id, row.author, row.description, row.owners.join(' ')]
-                .join(' ')
-                .toLowerCase()
-                .includes(query);
-        });
+        return rows().filter((row) => matchesAllFilters(row, settings, query));
     };
 
     /* --------------------------------------------------------------- 刷新 */
 
-    /*
-     * 每次刷新领一个号。以前这里有 `if (state.loading) return`，网络挂住的那十几秒里
-     * 点「重试」直接被吞掉——看起来就是点了没反应。现在旧的请求不再拦新的：
-     * 新的一次拿到号，旧的回来时号对不上，结果直接丢掉。
-     */
     let loadToken = 0;
 
     const refresh = async ({ force = false, quiet = false } = {}) => {
         const token = ++loadToken;
         state.loading = true;
-        state.error = null; // 先把上一次的报错清掉，点重试立刻有反应
+        state.error = null;
         if (!quiet) paint();
 
         try {
@@ -592,7 +910,7 @@ export default function activate(folium) {
                 rpc('market.catalog', { force }),
                 rpc('market.installed'),
             ]);
-            if (token !== loadToken) return; // 已经被更新的一次盖掉了
+            if (token !== loadToken) return;
 
             if (catalog?.ok) {
                 state.catalog = catalog;
@@ -604,7 +922,7 @@ export default function activate(folium) {
             if (installed?.ok) {
                 const map = new Map();
                 (installed.mods ?? []).forEach((mod) => {
-                    map.set(mod.id, { version: mod.version, name: mod.name, author: mod.author, directory: mod.directory });
+                    map.set(mod.id, mod);
                 });
                 state.installed = map;
             }
@@ -618,15 +936,26 @@ export default function activate(folium) {
                     (answer?.mods ?? []).forEach((mod) => {
                         map.set(mod.id, {
                             enabled: mod.enabled === true,
+                            sourcesOff: mod.sourcesOff === true,
+                            sources: Array.isArray(mod.sources) ? mod.sources : [],
                             status: mod.status ?? null,
                             version: mod.version ?? null,
                             signature: mod.signature ?? null,
+                            tier: mod.tier ?? 'user',
+                            kind: mod.kind ?? 'standard',
+                            uninstallable: typeof mod.uninstallable === 'boolean' ? mod.uninstallable : undefined,
                         });
                     });
                     state.host = map;
                 } catch (error) {
                     warn(`读取已装模组状态失败：${String(error?.message || error)}`);
                 }
+            }
+
+            // 清理已经不在当前列表里的旧勾选项
+            const validIds = new Set(rows().map((entry) => entry.id));
+            for (const id of Array.from(state.selected)) {
+                if (!validIds.has(id)) state.selected.delete(id);
             }
 
             const count = state.catalog?.mods?.length ?? 0;
@@ -639,22 +968,53 @@ export default function activate(folium) {
         }
     };
 
-    /* --------------------------------------------------------------- 安装 */
+    /* -------------------------------------------------- 单模组安装 / 启停 / 卸载 */
 
-    const enableMod = async (id) => {
+    const setModOn = async (row, enabled) => {
         const api = bridge();
         if (!api?.setModEnabled) {
             return { ok: false, error: 'no-bridge' };
         }
-        const answer = await api.setModEnabled(id, true);
+        const host = state.host.get(row.id) ?? null;
+        const sources = Array.isArray(host?.sources) ? host.sources : [];
+        if (sources.length > 0 && typeof api.setSourceState === 'function') {
+            if (enabled && !host?.enabled) {
+                const enabledAnswer = await api.setModEnabled(row.id, true);
+                if (!enabledAnswer?.ok) {
+                    return { ok: false, error: enabledAnswer?.error ?? 'enable-failed' };
+                }
+            }
+            const wanted = enabled ? 'enabled' : 'disabled';
+            const targets = enabled
+                ? (host?.sourcesOff ? sources : [])
+                : sources.filter((source) => source.state !== 'disabled');
+            for (const source of targets) {
+                // eslint-disable-next-line no-await-in-loop
+                const answer = await api.setSourceState(source.id, wanted);
+                if (!answer?.ok) {
+                    return { ok: false, error: answer?.error ?? 'source-state-failed' };
+                }
+            }
+            return { ok: true, error: null };
+        }
+        const answer = await api.setModEnabled(row.id, Boolean(enabled));
         return { ok: answer?.ok === true, error: answer?.error ?? null };
     };
 
-    const install = async (row) => {
-        if (jobOf(row.id)) return;
+    const uninstallOne = async (row) => {
+        const api = bridge();
+        if (!api?.uninstallMod) {
+            return { ok: false, error: 'no-uninstall-bridge' };
+        }
+        const answer = await api.uninstallMod(row.id);
+        return { ok: answer?.ok === true, error: answer?.error ?? null };
+    };
+
+    const install = async (row, { silentToast = false, skipRefresh = false } = {}) => {
+        if (jobOf(row.id)) return { ok: false, error: 'busy' };
         if (!row.download) {
-            toast(t('这个模组没有可下载的包。', 'This mod has no downloadable package.'), 'error');
-            return;
+            if (!silentToast) toast(t('这个模组没有可下载的包。', 'This mod has no downloadable package.'), 'error');
+            return { ok: false, error: 'no-download' };
         }
 
         setJob(row.id, { phase: 'download' });
@@ -668,69 +1028,203 @@ export default function activate(folium) {
             if (!download?.ok) {
                 const message = humanError(download?.error);
                 setJob(row.id, { phase: 'error', error: message });
-                toast(t(`「${row.name}」下载失败：${message}`, `${row.name}: ${message}`), 'error');
-                return;
+                if (!silentToast) toast(t(`「${row.name}」下载失败：${message}`, `${row.name}: ${message}`), 'error');
+                return { ok: false, error: download?.error ?? 'download-failed' };
             }
 
             setJob(row.id, { phase: 'install' });
             const api = bridge();
             if (!api?.installModFromZip) {
                 setJob(row.id, { phase: 'error', error: humanError('no-install-bridge') });
-                return;
+                return { ok: false, error: 'no-install-bridge' };
             }
             const answer = await api.installModFromZip(download.path);
             if (!answer?.ok) {
                 const message = humanError(answer?.error);
                 setJob(row.id, { phase: 'error', error: message });
-                toast(t(`「${row.name}」安装失败：${message}`, `${row.name}: ${message}`), 'error');
-                return;
+                if (!silentToast) toast(t(`「${row.name}」安装失败：${message}`, `${row.name}: ${message}`), 'error');
+                return { ok: false, error: answer?.error ?? 'install-failed' };
             }
 
-            // 装好了：宿主的安装器已经做过一次 loadAll，包也不再需要。
             void rpc('market.dropPackage', { path: download.path });
 
             setJob(row.id, { phase: 'enable' });
-            const enabled = await enableMod(row.id);
+            const enabled = await setModOn(row, true);
             setJob(row.id, null);
 
             if (enabled.ok) {
-                toast(t(`「${row.name}」已安装并启用`, `${row.name} installed and enabled`), 'info');
-            } else if (String(enabled.error ?? '').includes('declined')) {
-                toast(t(`「${row.name}」已安装，你取消了启用`, `${row.name} installed; enabling was cancelled`), 'info');
-            } else {
+                if (!silentToast) toast(t(`「${row.name}」已安装并启用`, `${row.name} installed and enabled`), 'info');
+                return { ok: true, enabled: true };
+            }
+            if (String(enabled.error ?? '').includes('declined')) {
+                if (!silentToast) toast(t(`「${row.name}」已安装，你取消了启用`, `${row.name} installed; enabling was cancelled`), 'info');
+                return { ok: true, enabled: false };
+            }
+            if (!silentToast) {
                 toast(t(`「${row.name}」已安装，启用时出错了：${humanError(enabled.error)}`, `${row.name} installed but enabling failed`), 'error');
             }
+            return { ok: true, enabled: false, error: enabled.error };
         } catch (error) {
             const message = String(error?.message || error);
             setJob(row.id, { phase: 'error', error: message });
-            toast(`${row.name}: ${message}`, 'error');
+            if (!silentToast) toast(`${row.name}: ${message}`, 'error');
+            return { ok: false, error: message };
         } finally {
-            await refresh({ force: false, quiet: true });
+            if (!skipRefresh) await refresh({ force: false, quiet: true });
         }
     };
 
-    const enableOnly = async (row) => {
-        if (jobOf(row.id)) return;
-        setJob(row.id, { phase: 'enable' });
-        const answer = await enableMod(row.id);
+    const toggleSingle = async (row, enabled) => {
+        if (jobOf(row.id) || state.batchRun) return;
+        if (row.isSelf && !enabled) {
+            toast(t('当前正在运行「模组市场」，如需停用请前往「设置 → 模组」。', 'Cannot disable Mod Market from inside itself; use Settings → Mods.'), 'info');
+            return;
+        }
+        setJob(row.id, { phase: enabled ? 'enable' : 'disable' });
+        const answer = await setModOn(row, enabled);
         setJob(row.id, null);
-        if (!answer.ok) {
-            const message = humanError(answer.error);
-            if (!String(answer.error ?? '').includes('declined')) {
-                toast(`${row.name}: ${message}`, 'error');
-            }
+        if (answer.ok) {
+            toast(
+                enabled ? t(`已启用「${row.name}」`, `Enabled ${row.name}`) : t(`已停用「${row.name}」`, `Disabled ${row.name}`),
+                'info'
+            );
+        } else if (!String(answer.error ?? '').includes('declined')) {
+            toast(`${row.name}: ${humanError(answer.error)}`, 'error');
+        }
+        await refresh({ force: false, quiet: true });
+    };
+
+    const uninstallSingle = async (row) => {
+        if (jobOf(row.id) || state.batchRun) return;
+        if (row.isSelf) {
+            toast(t('当前正在运行「模组市场」，如需卸载请前往「设置 → 模组」。', 'Cannot uninstall Mod Market from inside itself; use Settings → Mods.'), 'info');
+            return;
+        }
+        if (!row.uninstallable) {
+            toast(humanError('uninstall-not-user-mod'), 'info');
+            return;
+        }
+        setJob(row.id, { phase: 'uninstall' });
+        const answer = await uninstallOne(row);
+        setJob(row.id, null);
+        if (answer.ok) {
+            state.selected.delete(row.id);
+            toast(t(`已卸载「${row.name}」（已移入回收站）`, `Uninstalled ${row.name} (moved to Trash)`), 'info');
+            if (row.localOnly && state.detailId === row.id) closeSheet();
+        } else if (!String(answer.error ?? '').includes('declined')) {
+            toast(`${row.name}: ${humanError(answer.error)}`, 'error');
         }
         await refresh({ force: false, quiet: true });
     };
 
     const updateAll = async () => {
+        if (state.batchRun) return;
         const pending = rows().filter((row) => row.hasUpdate && !jobOf(row.id));
         if (pending.length === 0) return;
-        toast(t(`开始更新 ${pending.length} 个模组`, `Updating ${pending.length} mods`), 'info');
-        // 一次一个：宿主的 install 会在结尾重载所有模组，并发会把彼此的安装搅在一起。
-        for (const row of pending) {
-            // eslint-disable-next-line no-await-in-loop
-            await install(row);
+        await runBatch('update', pending);
+    };
+
+    /* ------------------------------------------------------------ 批量操作引擎 */
+
+    const batchTargets = () => {
+        const map = new Map(rows().map((row) => [row.id, row]));
+        const selectedRows = [];
+        state.selected.forEach((id) => {
+            const row = map.get(id);
+            if (row) selectedRows.push(row);
+        });
+        const enableTargets = selectedRows.filter((row) => row.installed && !row.enabled);
+        const disableTargets = selectedRows.filter((row) => row.installed && row.enabled && !row.isSelf);
+        const uninstallTargets = selectedRows.filter((row) => row.installed && row.uninstallable && !row.isSelf);
+        const updateTargets = selectedRows.filter((row) => row.hasUpdate && row.download);
+        const installTargets = selectedRows.filter((row) => !row.installed && row.download);
+        const skippedSelf = selectedRows.some((row) => row.isSelf);
+        const skippedBuiltin = selectedRows.filter((row) => row.installed && !row.uninstallable && !row.isSelf).length;
+        return {
+            selectedRows,
+            enableTargets,
+            disableTargets,
+            uninstallTargets,
+            updateTargets,
+            installTargets,
+            skippedSelf,
+            skippedBuiltin,
+        };
+    };
+
+    const runBatch = async (kind, targets) => {
+        if (state.batchRun || targets.length === 0) return;
+        const kindLabel = {
+            disable: t('批量停用', 'Batch disable'),
+            enable: t('批量启用', 'Batch enable'),
+            uninstall: t('批量卸载', 'Batch uninstall'),
+            update: t('批量更新', 'Batch update'),
+            install: t('批量安装', 'Batch install'),
+        }[kind] || t('批量操作', 'Batch');
+
+        state.batchRun = {
+            kind,
+            total: targets.length,
+            current: 0,
+            currentName: '',
+            ok: 0,
+            skipped: 0,
+            failed: 0,
+            cancelled: false,
+        };
+        paintBatchBar();
+
+        for (let index = 0; index < targets.length; index += 1) {
+            if (!state.batchRun || state.batchRun.cancelled) break;
+            const row = targets[index];
+            state.batchRun.current = index + 1;
+            state.batchRun.currentName = row.name;
+            paintBatchBar();
+
+            let result = { ok: false, error: 'unknown' };
+            try {
+                if (kind === 'disable') {
+                    setJob(row.id, { phase: 'disable' });
+                    result = await setModOn(row, false);
+                    setJob(row.id, null);
+                } else if (kind === 'enable') {
+                    setJob(row.id, { phase: 'enable' });
+                    result = await setModOn(row, true);
+                    setJob(row.id, null);
+                } else if (kind === 'uninstall') {
+                    setJob(row.id, { phase: 'uninstall' });
+                    result = await uninstallOne(row);
+                    setJob(row.id, null);
+                } else if (kind === 'update' || kind === 'install') {
+                    result = await install(row, { silentToast: true, skipRefresh: true });
+                }
+            } catch (error) {
+                setJob(row.id, null);
+                result = { ok: false, error: String(error?.message || error) };
+            }
+
+            if (!state.batchRun) break;
+            if (result.ok) {
+                state.batchRun.ok += 1;
+                state.selected.delete(row.id);
+            } else if (String(result.error ?? '').includes('declined')) {
+                state.batchRun.skipped += 1;
+            } else {
+                state.batchRun.failed += 1;
+            }
+            paintBatchBar();
+        }
+
+        const summary = state.batchRun;
+        state.batchRun = null;
+        await refresh({ force: false, quiet: true });
+
+        if (summary) {
+            const parts = [t(`成功 ${summary.ok} 个`, `${summary.ok} succeeded`)];
+            if (summary.skipped > 0) parts.push(t(`跳过 ${summary.skipped} 个`, `${summary.skipped} skipped`));
+            if (summary.failed > 0) parts.push(t(`失败 ${summary.failed} 个`, `${summary.failed} failed`));
+            if (summary.cancelled) parts.push(t('已中止剩余项', 'remaining cancelled'));
+            toast(`${kindLabel}：${parts.join('，')}`, summary.failed > 0 ? 'error' : 'info');
         }
     };
 
@@ -748,7 +1242,7 @@ export default function activate(folium) {
         }
     };
 
-    /* --------------------------------------------------------------- 绘制 */
+    /* --------------------------------------------------------------- DOM 引用 */
 
     let root = null;
     let body = null;
@@ -756,10 +1250,17 @@ export default function activate(folium) {
     let scrollbarEl = null;
     let scrollHideTimer = 0;
     let headMeta = null;
+    let headActions = null;
+    let catbar = null;
+    let catTrack = null;
+    let catMoreBtn = null;
+    let catPop = null;
     let toolbar = null;
+    let batchBar = null;
     let sheetWrap = null;
     let sheetScroll = null;
     let sheetFooter = null;
+    let confirmWrap = null;
     let lightbox = null;
 
     const permissionText = (id) => {
@@ -774,6 +1275,334 @@ export default function activate(folium) {
         return isZh() ? entry.zh : entry.en;
     };
 
+    /* ---------------------------------------------------- 顶部固定分类栏与防拥挤 */
+
+    // 计算当前搜索/状态/来源条件下，每个分类的总数与已装数（忽略当前选中的分类本身，方便跨分类切换）。
+    const computeCategoryStats = () => {
+        const settings = readSettings();
+        const query = state.query.trim().toLowerCase();
+        const allRows = rows();
+        const stats = new Map();
+        const cats = categoriesList();
+
+        stats.set('all', { total: 0, installed: 0, enabled: 0 });
+        cats.forEach((entry) => stats.set(entry.id, { total: 0, installed: 0, enabled: 0 }));
+
+        allRows.forEach((row) => {
+            if (!matchesBaseFilters(row, settings, query)) return;
+            const allStat = stats.get('all');
+            allStat.total += 1;
+            if (row.installed) allStat.installed += 1;
+            if (row.installed && row.enabled) allStat.enabled += 1;
+
+            const bucket = stats.get(row.category) ?? stats.get('other');
+            if (bucket) {
+                bucket.total += 1;
+                if (row.installed) bucket.installed += 1;
+                if (row.installed && row.enabled) bucket.enabled += 1;
+            }
+        });
+        return stats;
+    };
+
+    const closeCatPop = () => {
+        state.catPopOpen = false;
+        if (catPop) catPop.hidden = true;
+        if (catMoreBtn) {
+            catMoreBtn.classList.remove('is-open');
+            catMoreBtn.setAttribute('aria-expanded', 'false');
+        }
+    };
+
+    const renderCatPop = (stats) => {
+        if (!catPop) return;
+        const cats = [{ id: 'all', label: { 'zh-CN': '全部', en: 'All' } }, ...categoriesList()];
+        const overflowSet = new Set(state.overflowCategoryIds);
+        const shownCats = state.catPopAll
+            ? cats
+            : cats.filter((entry) => overflowSet.has(entry.id));
+
+        const title = state.catPopAll
+            ? t(`全部分类 (${cats.length})`, `All categories (${cats.length})`)
+            : t(`更多分类 (${shownCats.length})`, `More categories (${shownCats.length})`);
+        const toggleLabel = state.catPopAll
+            ? t('仅看折叠项', 'Overflow only')
+            : t('查看全部分类', 'Show all');
+
+        const itemsHtml = shownCats
+            .map((entry) => {
+                const st = stats.get(entry.id) ?? { total: 0, installed: 0, enabled: 0 };
+                const active = state.category === entry.id;
+                const zero = st.total === 0;
+                const instPill = st.installed > 0
+                    ? `<span class="mm-cat-pop-inst">${esc(t(`已装 ${st.installed}`, `${st.installed} inst`))}</span>`
+                    : '';
+                return (
+                    `<button type="button" class="mm-cat-pop-item${active ? ' is-on' : ''}${zero ? ' is-zero' : ''}" data-cat="${esc(entry.id)}">` +
+                    `<span class="mm-cat-pop-name">${esc(categoryLabel(entry.id))}</span>` +
+                    instPill +
+                    `<span class="mm-cat-pop-cnt">${st.total}</span>` +
+                    `</button>`
+                );
+            })
+            .join('');
+
+        catPop.innerHTML =
+            `<div class="mm-cat-pop-head">` +
+            `<span>${esc(title)}</span>` +
+            `<button type="button" class="mm-cat-pop-toggle" data-act="cat-pop-mode">${esc(toggleLabel)}</button>` +
+            `</div>` +
+            `<div class="mm-cat-pop-grid">${itemsHtml}</div>`;
+    };
+
+    /*
+     * Priority+ 自适应防拥挤布局：
+     *   - 宽屏时全部分类直接在一排完整展开，不出现「更多」按钮；
+     *   - 较窄拥挤时，自动把放不下的分类收入右侧「更多 +N ▾」悬浮网格面板；
+     *   - 若当前激活分类原本落在折叠区，自动将其提升到可见区，始终一眼知道当前所在分类。
+     */
+    const layoutCatbar = (precomputedStats) => {
+        if (!catbar || !catTrack || !catMoreBtn) return;
+        const stats = precomputedStats ?? computeCategoryStats();
+        const pills = Array.from(catTrack.querySelectorAll('[data-cat]'));
+        if (pills.length === 0) {
+            catMoreBtn.hidden = true;
+            closeCatPop();
+            return;
+        }
+
+        // 先全部显出以测量各自自然宽度
+        pills.forEach((pill) => {
+            pill.hidden = false;
+        });
+
+        const available = Math.floor(catbar.clientWidth);
+        if (available <= 0) {
+            catMoreBtn.hidden = true;
+            state.overflowCategoryIds = [];
+            return;
+        }
+
+        const gap = 5;
+        const widths = pills.map((pill) => Math.ceil(pill.getBoundingClientRect().width || pill.offsetWidth || 64));
+        const totalWidth = widths.reduce((sum, w) => sum + w, 0) + gap * Math.max(0, pills.length - 1);
+
+        if (totalWidth <= available) {
+            state.overflowCategoryIds = [];
+            catMoreBtn.hidden = true;
+            closeCatPop();
+            return;
+        }
+
+        // 拥挤了：给右侧「更多 +N ▾」按钮预留精确宽度（先填入样本文字再测量，防止首次挂载时为空宽）
+        catMoreBtn.hidden = false;
+        if (!catMoreBtn.textContent?.trim()) {
+            catMoreBtn.innerHTML = `${esc(t('更多 +12', 'More +12'))}${SVG_CHEVRON}`;
+        }
+        const moreReserve = Math.max(96, Math.ceil(catMoreBtn.getBoundingClientRect().width || 0)) + 8;
+        const budget = Math.max(widths[0], available - moreReserve);
+
+        const visibleIndices = [0]; // 「全部」始终固定在最左侧第一位
+        let used = widths[0];
+        for (let index = 1; index < pills.length; index += 1) {
+            const need = gap + widths[index];
+            if (used + need <= budget) {
+                visibleIndices.push(index);
+                used += need;
+            } else {
+                break;
+            }
+        }
+
+        // 选中了被折叠的分类时，将其提升到可见排（从末尾腾出空间，永不挤掉「全部」）
+        const activeIndex = pills.findIndex((pill) => pill.dataset.cat === state.category);
+        if (activeIndex > 0 && !visibleIndices.includes(activeIndex)) {
+            const activeNeed = gap + widths[activeIndex];
+            while (visibleIndices.length > 1 && used + activeNeed > budget) {
+                const popped = visibleIndices.pop();
+                used -= gap + widths[popped];
+            }
+            if (used + activeNeed <= budget || visibleIndices.length === 1) {
+                visibleIndices.push(activeIndex);
+            }
+        }
+
+        const visibleSet = new Set(visibleIndices);
+        const overflowIds = [];
+        pills.forEach((pill, index) => {
+            const keep = visibleSet.has(index);
+            pill.hidden = !keep;
+            if (!keep && pill.dataset.cat) overflowIds.push(pill.dataset.cat);
+        });
+
+        state.overflowCategoryIds = overflowIds;
+        if (overflowIds.length === 0) {
+            catMoreBtn.hidden = true;
+            closeCatPop();
+            return;
+        }
+
+        catMoreBtn.hidden = false;
+        catMoreBtn.innerHTML = `${esc(t(`更多 +${overflowIds.length}`, `More +${overflowIds.length}`))}${SVG_CHEVRON}`;
+        renderCatPop(stats);
+    };
+
+    const paintCatbar = () => {
+        if (!catTrack) return;
+        const stats = computeCategoryStats();
+        const items = [{ id: 'all', label: { 'zh-CN': '全部', en: 'All' } }, ...categoriesList()];
+        catTrack.innerHTML = items
+            .map((entry) => {
+                const st = stats.get(entry.id) ?? { total: 0, installed: 0, enabled: 0 };
+                const active = state.category === entry.id;
+                const zero = st.total === 0;
+                const dot = entry.id !== 'all' && st.installed > 0 ? '<span class="mm-cat-dot" aria-hidden="true"></span>' : '';
+                const tip = st.installed > 0
+                    ? t(
+                        `${categoryLabel(entry.id)}：共 ${st.total} 个（已装 ${st.installed} 个，已启用 ${st.enabled} 个）`,
+                        `${categoryLabel(entry.id)}: ${st.total} total (${st.installed} installed, ${st.enabled} enabled)`
+                    )
+                    : t(`${categoryLabel(entry.id)}：共 ${st.total} 个`, `${categoryLabel(entry.id)}: ${st.total} mods`);
+                return (
+                    `<button type="button" class="mm-cat-pill${active ? ' is-on' : ''}${zero ? ' is-zero' : ''}" ` +
+                    `data-cat="${esc(entry.id)}" title="${esc(tip)}">` +
+                    `${dot}<span>${esc(categoryLabel(entry.id))}</span><span class="mm-cat-cnt">${st.total}</span></button>`
+                );
+            })
+            .join('');
+        layoutCatbar(stats);
+    };
+
+    /* ----------------------------------------------------------- 批量栏渲染 */
+
+    const paintBatchBar = () => {
+        if (!batchBar) return;
+        if (!state.batchMode && !state.batchRun) {
+            batchBar.hidden = true;
+            return;
+        }
+        batchBar.hidden = false;
+
+        if (state.batchRun) {
+            const run = state.batchRun;
+            const pct = run.total > 0 ? Math.min(100, Math.round((run.current / run.total) * 100)) : 0;
+            const kindLabel = {
+                disable: t('批量停用', 'Disabling'),
+                enable: t('批量启用', 'Enabling'),
+                uninstall: t('批量卸载', 'Uninstalling'),
+                update: t('批量更新', 'Updating'),
+                install: t('批量安装', 'Installing'),
+            }[run.kind] || t('执行中', 'Running');
+            const detail = t(
+                `正在${kindLabel} (${run.current}/${run.total})：${run.currentName}（成功 ${run.ok}${run.skipped ? ` · 跳过 ${run.skipped}` : ''}${run.failed ? ` · 失败 ${run.failed}` : ''}）`,
+                `${kindLabel} (${run.current}/${run.total}): ${run.currentName} (${run.ok} ok${run.skipped ? `, ${run.skipped} skipped` : ''}${run.failed ? `, ${run.failed} failed` : ''})`
+            );
+            batchBar.innerHTML =
+                `<div class="mm-batch-run">` +
+                `<div class="mm-batch-bar"><i style="width:${pct}%"></i></div>` +
+                `<span class="mm-batch-run-text">${esc(detail)}</span>` +
+                `<button type="button" class="mm-btn is-small is-danger" data-act="batch-stop"${run.cancelled ? ' disabled' : ''}>` +
+                `${esc(run.cancelled ? t('正在停止…', 'Stopping…') : t('停止后续', 'Stop remaining'))}</button>` +
+                `</div>`;
+            return;
+        }
+
+        const selectableVisible = visibleRows().filter((row) => !row.isSelf);
+        const visibleInstalledCount = selectableVisible.filter((row) => row.installed).length;
+        const visibleEnabledCount = selectableVisible.filter((row) => row.installed && row.enabled).length;
+        const allVisSelected = selectableVisible.length > 0 && selectableVisible.every((row) => state.selected.has(row.id));
+        const bt = batchTargets();
+        const hasUninstallBridge = typeof bridge()?.uninstallMod === 'function';
+
+        batchBar.innerHTML =
+            `<div class="mm-batch-left">` +
+            `<span class="mm-batch-count">${esc(t(`已选 ${bt.selectedRows.length} 项`, `${bt.selectedRows.length} selected`))}</span>` +
+            `<button type="button" class="mm-btn is-small" data-act="sel-all-visible"${selectableVisible.length === 0 ? ' disabled' : ''}>` +
+            `${esc(allVisSelected ? t('取消全选当前', 'Deselect visible') : t('全选当前', 'Select visible'))}</button>` +
+            `<button type="button" class="mm-btn is-small" data-act="sel-installed"${visibleInstalledCount === 0 ? ' disabled' : ''} title="${esc(t('选中当前列表中的全部已安装模组', 'Select all installed mods in the current list'))}">${esc(t(`选当前已装 (${visibleInstalledCount})`, `Installed (${visibleInstalledCount})`))}</button>` +
+            `<button type="button" class="mm-btn is-small" data-act="sel-enabled"${visibleEnabledCount === 0 ? ' disabled' : ''} title="${esc(t('选中当前列表中的全部已启用模组', 'Select all enabled mods in the current list'))}">${esc(t(`选当前已启 (${visibleEnabledCount})`, `Enabled (${visibleEnabledCount})`))}</button>` +
+            `<button type="button" class="mm-btn is-small is-ghost" data-act="sel-clear"${bt.selectedRows.length === 0 ? ' disabled' : ''}>${esc(t('清空', 'Clear'))}</button>` +
+            `</div>` +
+            `<div class="mm-batch-right">` +
+            `<button type="button" class="mm-btn is-small" data-act="batch-enable"${bt.enableTargets.length === 0 ? ' disabled' : ''}>` +
+            `${esc(t(`批量启用 (${bt.enableTargets.length})`, `Enable (${bt.enableTargets.length})`))}</button>` +
+            `<button type="button" class="mm-btn is-small" data-act="batch-disable"${bt.disableTargets.length === 0 ? ' disabled' : ''}>` +
+            `${esc(t(`批量停用 (${bt.disableTargets.length})`, `Disable (${bt.disableTargets.length})`))}</button>` +
+            (bt.updateTargets.length > 0
+                ? `<button type="button" class="mm-btn is-small is-primary" data-act="batch-update">` +
+                  `${esc(t(`批量更新 (${bt.updateTargets.length})`, `Update (${bt.updateTargets.length})`))}</button>`
+                : '') +
+            (bt.installTargets.length > 0
+                ? `<button type="button" class="mm-btn is-small is-primary" data-act="batch-install">` +
+                  `${esc(t(`批量安装 (${bt.installTargets.length})`, `Install (${bt.installTargets.length})`))}</button>`
+                : '') +
+            `<button type="button" class="mm-btn is-small is-danger" data-act="batch-uninstall"` +
+            `${bt.uninstallTargets.length === 0 || !hasUninstallBridge ? ' disabled' : ''}` +
+            ` title="${esc(hasUninstallBridge ? t('移入系统回收站，保留配置数据', 'Moves to Trash; keeps mod data') : humanError('no-uninstall-bridge'))}">` +
+            `${SVG_TRASH}${esc(t(`批量卸载 (${bt.uninstallTargets.length})`, `Uninstall (${bt.uninstallTargets.length})`))}</button>` +
+            `<button type="button" class="mm-btn is-small is-ghost" data-act="toggle-batch">${esc(t('完成', 'Done'))}</button>` +
+            `</div>`;
+    };
+
+    /* ----------------------------------------------------------- 批量卸载确认弹窗 */
+
+    const openUninstallConfirm = (bt) => {
+        if (!confirmWrap || bt.uninstallTargets.length === 0) return;
+        state.confirmUninstall = {
+            targets: bt.uninstallTargets,
+            skippedSelf: bt.skippedSelf,
+            skippedBuiltin: bt.skippedBuiltin,
+        };
+        const listHtml = bt.uninstallTargets
+            .map((row) => `<span class="mm-pill">${esc(row.name)} <em>v${esc(row.installedVersion || row.version)}</em></span>`)
+            .join('');
+        const notes = [];
+        if (bt.skippedSelf) {
+            notes.push(t('已自动跳过「模组市场」自身，避免批量中途中断。', 'Mod Market itself is skipped automatically.'));
+        }
+        if (bt.skippedBuiltin > 0) {
+            notes.push(t(`已跳过 ${bt.skippedBuiltin} 个内置模组（内置模组仅可停用，不可卸载）。`, `Skipped ${bt.skippedBuiltin} built-in mod(s) that cannot be uninstalled.`));
+        }
+
+        confirmWrap.innerHTML =
+            `<div class="mm-confirm-backdrop" data-act="confirm-cancel"></div>` +
+            `<section class="mm-confirm" role="alertdialog" aria-modal="true">` +
+            `<div class="mm-confirm-head"><span class="mm-confirm-ico">${SVG_TRASH}</span>` +
+            `<span>${esc(t(`确认批量卸载 ${bt.uninstallTargets.length} 个模组？`, `Uninstall ${bt.uninstallTargets.length} mods?`))}</span></div>` +
+            `<div class="mm-confirm-desc">${esc(
+                t(
+                    '模组文件夹会被移入系统回收站（而非永久删除），模组保存的数据与设置会保留。Folia 宿主会对每个模组弹出一次原生安全确认窗口，过程中可随时点击「停止后续」。',
+                    'Each mod folder will be moved to the Trash while keeping saved data. Folia will show its native confirmation dialog per mod; you can stop remaining items anytime.'
+                )
+            )}</div>` +
+            `<div class="mm-confirm-list">${listHtml}</div>` +
+            (notes.length > 0 ? `<div class="mm-confirm-note">${esc(notes.join(' '))}</div>` : '') +
+            `<div class="mm-confirm-foot">` +
+            `<button type="button" class="mm-btn" data-act="confirm-cancel">${esc(t('取消', 'Cancel'))}</button>` +
+            `<button type="button" class="mm-btn is-danger-solid" data-act="confirm-uninstall-go">` +
+            `${SVG_TRASH}${esc(t(`开始卸载 (${bt.uninstallTargets.length})`, `Uninstall (${bt.uninstallTargets.length})`))}</button>` +
+            `</div></section>`;
+
+        confirmWrap.hidden = false;
+        root?.classList.add('is-confirm-open');
+        void confirmWrap.offsetWidth;
+        confirmWrap.classList.add('is-open');
+    };
+
+    const closeUninstallConfirm = () => {
+        if (!confirmWrap || confirmWrap.hidden) return;
+        state.confirmUninstall = null;
+        confirmWrap.classList.remove('is-open');
+        root?.classList.remove('is-confirm-open');
+        window.setTimeout(() => {
+            if (confirmWrap && !confirmWrap.classList.contains('is-open')) {
+                confirmWrap.hidden = true;
+            }
+        }, 180);
+    };
+
+    /* ----------------------------------------------------------- 卡片与列表绘制 */
+
     const badgesOf = (row) => {
         const badges = [];
         if (row.channel === 'beta') {
@@ -785,12 +1614,35 @@ export default function activate(folium) {
         } else {
             badges.push(`<span class="mm-tag">${esc(t('本地', 'Local'))}</span>`);
         }
+        badges.push(`<span class="mm-tag is-cat">${esc(categoryLabel(row.category))}</span>`);
         if (row.hasUpdate) {
             badges.push(`<span class="mm-tag is-update">${esc(t('可更新', 'Update'))}</span>`);
         } else if (row.installed) {
-            badges.push(`<span class="mm-tag is-installed">${esc(t('已安装', 'Installed'))}</span>`);
+            badges.push(
+                row.enabled
+                    ? `<span class="mm-tag is-enabled">${esc(t('已启用', 'Enabled'))}</span>`
+                    : `<span class="mm-tag is-disabled">${esc(t('已停用', 'Disabled'))}</span>`
+            );
         }
         return badges.join('');
+    };
+
+    const listBadgesOf = (row) => {
+        const pills = [];
+        if (row.channel === 'beta') pills.push(`<span class="mm-pill is-beta">Beta</span>`);
+        else if (row.origin === 'official') pills.push(`<span class="mm-pill is-official">${esc(t('官方', 'Official'))}</span>`);
+        else if (row.origin === 'local') pills.push(`<span class="mm-pill">${esc(t('本地', 'Local'))}</span>`);
+        pills.push(`<span class="mm-pill">${esc(categoryLabel(row.category))}</span>`);
+        if (row.hasUpdate) {
+            pills.push(`<span class="mm-pill is-update">${esc(t('可更新', 'Update'))}</span>`);
+        } else if (row.installed) {
+            pills.push(
+                row.enabled
+                    ? `<span class="mm-pill is-enabled">${esc(t('已启用', 'Enabled'))}</span>`
+                    : `<span class="mm-pill is-disabled">${esc(t('已停用', 'Disabled'))}</span>`
+            );
+        }
+        return pills.join('');
     };
 
     const thumbHtml = (row, settings) => {
@@ -803,38 +1655,59 @@ export default function activate(folium) {
     const cardAction = (row) => {
         const job = jobOf(row.id);
         if (job && job.phase !== 'error') {
-            const label =
-                job.phase === 'download'
-                    ? t('下载中…', 'Downloading…')
-                    : job.phase === 'install'
-                        ? t('安装中…', 'Installing…')
-                        : t('等待确认…', 'Waiting…');
-            return `<button class="mm-btn is-small" disabled>${esc(label)}</button>`;
+            const label = {
+                download: t('下载中…', 'Downloading…'),
+                install: t('安装中…', 'Installing…'),
+                disable: t('停用中…', 'Disabling…'),
+                uninstall: t('卸载中…', 'Uninstalling…'),
+                enable: t('等待确认…', 'Waiting…'),
+            }[job.phase] || t('处理中…', 'Working…');
+            return `<button type="button" class="mm-btn is-small" disabled>${esc(label)}</button>`;
         }
-        // 出错后把按钮还给用户，改完网络 / 权限能直接重来
+
         const retry = job?.phase === 'error';
         if (retry) {
             const act = row.hasUpdate || !row.installed ? 'install' : 'enable';
-            return `<button class="mm-btn is-small is-primary" data-act="${act}" data-id="${esc(row.id)}">${esc(t('重试', 'Retry'))}</button>`;
+            return `<button type="button" class="mm-btn is-small is-primary" data-act="${act}" data-id="${esc(row.id)}">${esc(t('重试', 'Retry'))}</button>`;
         }
-        if (row.localOnly) {
-            if (!row.installed) {
-                return `<button class="mm-btn is-small" disabled>${esc(t('市场外', 'Not in market'))}</button>`;
-            }
-            return row.enabled
-                ? `<button class="mm-btn is-small" disabled>${esc(t('已启用', 'Enabled'))}</button>`
-                : `<button class="mm-btn is-small is-primary" data-act="enable" data-id="${esc(row.id)}">${esc(t('启用', 'Enable'))}</button>`;
-        }
+
+        const parts = [];
+        const canUninstall = row.installed && row.uninstallable && !row.isSelf && typeof bridge()?.uninstallMod === 'function';
+
         if (row.hasUpdate) {
-            return `<button class="mm-btn is-small is-primary" data-act="install" data-id="${esc(row.id)}">${esc(t(`更新到 ${row.version}`, `Update to ${row.version}`))}</button>`;
-        }
-        if (row.installed) {
-            if (row.enabled) {
-                return `<button class="mm-btn is-small" disabled>${esc(t('已启用', 'Enabled'))}</button>`;
+            parts.push(
+                `<button type="button" class="mm-btn is-small is-primary" data-act="install" data-id="${esc(row.id)}">${esc(t('更新', 'Update'))}</button>`
+            );
+        } else if (row.installed) {
+            if (row.isSelf) {
+                parts.push(
+                    `<button type="button" class="mm-btn is-small" disabled title="${esc(t('当前正在运行此模组', 'Currently running this mod'))}">${esc(t('运行中', 'Active'))}</button>`
+                );
+            } else if (row.enabled) {
+                parts.push(
+                    `<button type="button" class="mm-btn is-small is-outline" data-act="disable" data-id="${esc(row.id)}">${esc(t('停用', 'Disable'))}</button>`
+                );
+            } else {
+                parts.push(
+                    `<button type="button" class="mm-btn is-small is-primary" data-act="enable" data-id="${esc(row.id)}">${esc(t('启用', 'Enable'))}</button>`
+                );
             }
-            return `<button class="mm-btn is-small is-primary" data-act="enable" data-id="${esc(row.id)}">${esc(t('启用', 'Enable'))}</button>`;
+        } else if (row.download) {
+            parts.push(
+                `<button type="button" class="mm-btn is-small is-primary" data-act="install" data-id="${esc(row.id)}">${esc(t('安装', 'Install'))}</button>`
+            );
+        } else {
+            parts.push(`<button type="button" class="mm-btn is-small" disabled>${esc(t('市场外', 'Not in market'))}</button>`);
         }
-        return `<button class="mm-btn is-small is-primary" data-act="install" data-id="${esc(row.id)}">${esc(t('安装', 'Install'))}</button>`;
+
+        if (canUninstall && !state.batchMode) {
+            parts.push(
+                `<button type="button" class="mm-btn is-icon is-icon-danger" data-act="uninstall" data-id="${esc(row.id)}" ` +
+                `title="${esc(t('卸载模组（移入回收站）', 'Uninstall mod (move to Trash)'))}" aria-label="${esc(t('卸载', 'Uninstall'))}">${SVG_TRASH}</button>`
+            );
+        }
+
+        return parts.join('');
     };
 
     const cardHtml = (row, settings) => {
@@ -842,25 +1715,40 @@ export default function activate(folium) {
         const permCount = row.permissions.length;
         const permHint = permCount === 0
             ? t('无需权限', 'No permissions')
-            : t(`${permCount} 项权限`, `${permCount} permissions`);
+            : t(`${permCount} 项权限`, `${permCount} perms`);
         const jobRow = job
             ? job.phase === 'error'
                 ? `<div class="mm-job is-err">${esc(job.error || t('出错了', 'Failed'))}</div>`
                 : `<div class="mm-progress"><i></i></div><div class="mm-job">${esc(
                     job.phase === 'download' ? t('正在下载并核对哈希…', 'Downloading and verifying…')
                         : job.phase === 'install' ? t('交给宿主安装…', 'Installing…')
-                            : t('等待宿主确认窗口…', 'Waiting for the host dialog…')
+                            : job.phase === 'disable' ? t('正在停用…', 'Disabling…')
+                                : job.phase === 'uninstall' ? t('等待宿主确认卸载…', 'Waiting for uninstall dialog…')
+                                    : t('等待宿主确认窗口…', 'Waiting for host dialog…')
                 )}</div>`
             : '';
+
+        const selected = state.batchMode && state.selected.has(row.id);
+        const batchMarker = state.batchMode
+            ? row.isSelf
+                ? `<span class="mm-check-self" title="${esc(t('批量操作将自动跳过模组市场自身', 'Mod Market itself is skipped in batch actions'))}">${esc(t('当前', 'Self'))}</span>`
+                : `<span class="mm-check" aria-hidden="true">${SVG_CHECK}</span>`
+            : '';
+
         return (
-            `<article class="mm-card" data-card="${esc(row.id)}" data-origin="${esc(row.origin)}"` +
-            ` data-channel="${esc(row.channel)}" data-installed="${row.installed ? '1' : '0'}">` +
+            `<article class="mm-card${selected ? ' is-selected' : ''}" data-card="${esc(row.id)}" ` +
+            `data-origin="${esc(row.origin)}" data-channel="${esc(row.channel)}" ` +
+            `data-category="${esc(row.category)}" data-installed="${row.installed ? '1' : '0'}" ` +
+            `data-enabled="${row.installed && row.enabled ? '1' : '0'}" data-update="${row.hasUpdate ? '1' : '0'}">` +
+            batchMarker +
             thumbHtml(row, settings) +
             `<div class="mm-card-main">` +
-            `<div class="mm-card-name">${esc(row.name)}<span class="mm-ver">v${esc(row.version)}</span></div>` +
+            `<div class="mm-card-name"><span class="mm-card-name-txt">${esc(row.name)}</span>` +
+            `<span class="mm-ver">v${esc(row.version)}</span>` +
+            `<span class="mm-list-badges">${listBadgesOf(row)}</span></div>` +
             `<div class="mm-card-by">${esc(row.author || t('未署名', 'unattributed'))}${
                 row.installedVersion && row.installedVersion !== row.version
-                    ? ` · ${esc(t(`已装 ${row.installedVersion}`, `installed ${row.installedVersion}`))}`
+                    ? ` · ${esc(t(`已装 v${row.installedVersion}`, `installed v${row.installedVersion}`))}`
                     : ''
             }</div>` +
             `<p class="mm-card-desc">${esc(row.description)}</p>` +
@@ -868,13 +1756,13 @@ export default function activate(folium) {
             jobRow +
             `<div class="mm-card-foot">` +
             `<span class="mm-perm-dot">${esc(permHint)}${row.download && row.download.size ? ` · ${esc(formatSize(row.download.size))}` : ''}</span>` +
-            `<button class="mm-btn is-small is-ghost" data-act="detail" data-id="${esc(row.id)}">${esc(t('详情', 'Details'))}</button>` +
+            `<div class="mm-card-foot-acts">` +
+            `<button type="button" class="mm-btn is-small is-ghost" data-act="detail" data-id="${esc(row.id)}">${esc(t('详情', 'Details'))}</button>` +
             cardAction(row) +
-            `</div></article>`
+            `</div></div></article>`
         );
     };
 
-    // 连不上市场时的整页提示：原因写清楚，两个按钮都能真的按下去。
     const retryHtml = () => {
         const busy = state.loading;
         const reason = state.error || t('检查一下网络或代理，然后重试。', 'Check your network or proxy, then retry.');
@@ -892,11 +1780,7 @@ export default function activate(folium) {
         );
     };
 
-    // 搜索用的小写索引：查的时候不打 DOM，改一次数据建一次。
     const searchIndex = new Map();
-
-    const searchTextOf = (row) =>
-        [row.name, row.id, row.author, row.description, row.owners.join(' ')].join(' ').toLowerCase();
 
     const listHtml = () => {
         const settings = readSettings();
@@ -921,25 +1805,24 @@ export default function activate(folium) {
                         `当前显示的是 ${relativeTime(state.catalog.fetchedAt)}的缓存，没能连上官方站`,
                         `Showing a cache from ${relativeTime(state.catalog.fetchedAt)}; the market is unreachable`
                     )
-                )}<button class="mm-btn is-small" data-act="refresh">${esc(t('重新读取', 'Retry'))}</button></div>`
+                )}<button type="button" class="mm-btn is-small" data-act="refresh">${esc(t('重新读取', 'Retry'))}</button></div>`
             );
         }
-        if (updates.length > 0) {
+        if (updates.length > 0 && !state.batchMode) {
             banners.push(
                 `<div class="mm-banner">${esc(t(`${updates.length} 个模组有新版本`, `${updates.length} updates available`))}` +
-                `<button class="mm-btn is-small" data-act="update-all">${esc(t('全部更新', 'Update all'))}</button></div>`
+                `<button type="button" class="mm-btn is-small" data-act="update-all">${esc(t('全部更新', 'Update all'))}</button></div>`
             );
         }
 
-        // 全部卡片一次画完，过滤只切 is-hidden：不再每敲一个字就把整张表重建一遍。
         return (
             banners.join('') +
-            `<div class="mm-grid">${list.map((row) => cardHtml(row, settings)).join('')}</div>` +
+            `<div class="mm-grid${state.view === 'list' ? ' is-list' : ''}">${list.map((row) => cardHtml(row, settings)).join('')}</div>` +
             `<div class="mm-empty is-hidden" data-empty></div>`
         );
     };
 
-    const applyFilter = () => {
+    const applyFilter = ({ updateCategories = true } = {}) => {
         if (!body) return;
         const settings = readSettings();
         const query = state.query.trim().toLowerCase();
@@ -947,16 +1830,35 @@ export default function activate(folium) {
 
         body.querySelectorAll('[data-card]').forEach((card) => {
             const data = card.dataset;
+            const installed = data.installed === '1';
+            const enabled = data.enabled === '1';
+            const hasUpdate = data.update === '1';
+
             let visible = true;
-            if (state.filter === 'installed') visible = data.installed === '1';
-            else if (state.filter === 'official') visible = data.origin === 'official';
-            else if (state.filter === 'community') visible = data.origin === 'community';
-            else if (state.filter === 'beta') visible = data.channel === 'beta';
-            else if (!settings.betaChannel) visible = data.channel !== 'beta';
+            if (state.category !== 'all' && data.category !== state.category) visible = false;
+
+            if (visible) {
+                if (state.statusFilter === 'installed') visible = installed;
+                else if (state.statusFilter === 'enabled') visible = installed && enabled;
+                else if (state.statusFilter === 'disabled') visible = installed && !enabled;
+                else if (state.statusFilter === 'updates') visible = hasUpdate;
+            }
+
+            if (visible) {
+                if (state.originFilter === 'official') visible = data.origin === 'official';
+                else if (state.originFilter === 'community') visible = data.origin === 'community';
+                else if (state.originFilter === 'beta') visible = data.channel === 'beta';
+                else if (state.originFilter === 'local') visible = data.origin === 'local';
+                else if (!settings.betaChannel && state.statusFilter === 'all' && data.channel === 'beta' && !installed) {
+                    visible = false;
+                }
+            }
+
             if (visible && query) {
                 const text = searchIndex.get(data.card) ?? '';
                 visible = text.includes(query);
             }
+
             card.classList.toggle('is-hidden', !visible);
             if (visible) shown += 1;
         });
@@ -964,11 +1866,15 @@ export default function activate(folium) {
         const empty = body.querySelector('[data-empty]');
         if (empty) {
             empty.textContent = query
-                ? t('没有匹配的模组，换个关键词试试。', 'No mods match that search.')
-                : t('这个过滤条件下没有模组。', 'No mods under this filter.');
+                ? t('没有匹配的模组，换个关键词或切换分类试试。', 'No mods match that search.')
+                : t('当前分类与筛选条件下没有模组。', 'No mods under this category and filter.');
             empty.classList.toggle('is-hidden', shown > 0);
         }
+
+        if (updateCategories) paintCatbar();
+        if (state.batchMode) paintBatchBar();
         syncScrollbar();
+        queueThumbCheck();
     };
 
     /* --------------------------------------------------------- 详情卡片 */
@@ -987,38 +1893,65 @@ export default function activate(folium) {
     const sheetActionHtml = (row) => {
         const job = jobOf(row.id);
         if (job && job.phase !== 'error') {
-            const label = job.phase === 'download'
-                ? t('下载中…', 'Downloading…')
-                : job.phase === 'install'
-                    ? t('安装中…', 'Installing…')
-                    : t('等待确认…', 'Waiting…');
-            return `<button type="button" class="mm-btn is-primary" disabled>${esc(label)}</button>`;
+            const label = {
+                download: t('下载中…', 'Downloading…'),
+                install: t('安装中…', 'Installing…'),
+                disable: t('停用中…', 'Disabling…'),
+                uninstall: t('卸载中…', 'Uninstalling…'),
+                enable: t('等待确认…', 'Waiting…'),
+            }[job.phase] || t('处理中…', 'Working…');
+            return `<div class="mm-sheet-footer-row"><button type="button" class="mm-btn is-primary" disabled>${esc(label)}</button></div>`;
         }
         if (job?.phase === 'error') {
             const act = row.hasUpdate || !row.installed ? 'install' : 'enable';
-            return `<button type="button" class="mm-btn is-primary" data-act="${act}" data-id="${esc(row.id)}">${esc(t('重试', 'Retry'))}</button>`;
+            return `<div class="mm-sheet-footer-row"><button type="button" class="mm-btn is-primary" data-act="${act}" data-id="${esc(row.id)}">${esc(t('重试', 'Retry'))}</button></div>`;
         }
-        if (row.localOnly) {
-            return `<button type="button" class="mm-btn" data-act="open-dir">${esc(t('打开模组目录', 'Open mods folder'))}</button>`;
-        }
+
+        const buttons = [];
+        const canUninstall = row.installed && row.uninstallable && !row.isSelf && typeof bridge()?.uninstallMod === 'function';
+
         if (row.hasUpdate) {
-            return `<button type="button" class="mm-btn is-primary" data-act="install" data-id="${esc(row.id)}">${esc(
-                t(`更新到 ${row.version}`, `Update to ${row.version}`)
-            )}</button>`;
+            buttons.push(
+                `<button type="button" class="mm-btn is-primary" data-act="install" data-id="${esc(row.id)}">${esc(
+                    t(`更新到 v${row.version}`, `Update to v${row.version}`)
+                )}</button>`
+            );
         }
+
         if (row.installed) {
-            return row.enabled
-                ? `<button type="button" class="mm-btn" disabled>${esc(t('已启用', 'Enabled'))}</button>`
-                : `<button type="button" class="mm-btn is-primary" data-act="enable" data-id="${esc(row.id)}">${esc(t('启用', 'Enable'))}</button>`;
+            if (row.isSelf) {
+                buttons.push(
+                    `<button type="button" class="mm-btn" disabled>${esc(t('当前正在运行（请在设置 → 模组管理）', 'Running (manage in Settings → Mods)'))}</button>`
+                );
+            } else if (row.enabled) {
+                buttons.push(
+                    `<button type="button" class="mm-btn is-outline${row.hasUpdate ? ' is-compact' : ''}" data-act="disable" data-id="${esc(row.id)}">${esc(t('停用', 'Disable'))}</button>`
+                );
+            } else {
+                buttons.push(
+                    `<button type="button" class="mm-btn${row.hasUpdate ? ' is-outline is-compact' : ' is-primary'}" data-act="enable" data-id="${esc(row.id)}">${esc(t('启用', 'Enable'))}</button>`
+                );
+            }
+            if (canUninstall) {
+                buttons.push(
+                    `<button type="button" class="mm-btn is-danger is-compact" data-act="uninstall" data-id="${esc(row.id)}">${SVG_TRASH}${esc(t('卸载', 'Uninstall'))}</button>`
+                );
+            } else if (row.localOnly && !row.isSelf) {
+                buttons.push(
+                    `<button type="button" class="mm-btn is-compact" data-act="open-dir">${esc(t('打开目录', 'Open folder'))}</button>`
+                );
+            }
+        } else if (row.download) {
+            buttons.push(
+                `<button type="button" class="mm-btn is-primary" data-act="install" data-id="${esc(row.id)}">${esc(t('安装', 'Install'))}</button>`
+            );
+        } else {
+            buttons.push(`<button type="button" class="mm-btn" data-act="open-dir">${esc(t('打开模组目录', 'Open mods folder'))}</button>`);
         }
-        return `<button type="button" class="mm-btn is-primary" data-act="install" data-id="${esc(row.id)}">${esc(t('安装', 'Install'))}</button>`;
+
+        return `<div class="mm-sheet-footer-row">${buttons.join('')}</div>`;
     };
 
-    /*
-     * 卡片内容：封面 → 名字（旁边挂 Beta / 官方 + 版本）→ 作者 / 维护者 / 大小 / 签名时间
-     * → 三个链接按钮 → 功能简介（默认 6 行，可展开）→ 其他信息 → 权限（放最后）。
-     * 安装按钮不在这里，它固定在卡片底部那条 footer 里。
-     */
     const sheetContentHtml = (row) => {
         const cover = coverUrlOf(row);
         const coverHtml = cover
@@ -1028,6 +1961,7 @@ export default function activate(folium) {
             : `<div class="mm-sheet-cover"><div class="mm-ph">${esc(String(row.name || row.id).slice(0, 2))}</div></div>`;
 
         const meta = [
+            `<span><i>${esc(t('分类', 'Category'))}</i>${esc(categoryLabel(row.category))}</span>`,
             `<span><i>${esc(t('来源', 'From'))}</i>${esc(
                 row.origin === 'official' ? t('官方', 'Official') : row.origin === 'community' ? t('社区', 'Community') : t('本地', 'Local')
             )}</span>`,
@@ -1063,19 +1997,23 @@ export default function activate(folium) {
             `</div>`;
 
         const facts = [];
+        facts.push([t('分类', 'Category'), `<span class="mm-pill">${esc(categoryLabel(row.category))}</span>`]);
         if (row.folia) facts.push([t('兼容 Folia', 'Needs Folia'), `<code>${esc(row.folia)}</code>`]);
         if (row.depends.length > 0) facts.push([t('依赖', 'Depends'), esc(row.depends.join('、'))]);
         if (row.experimental.length > 0) {
             facts.push([
                 t('实验接口', 'Experimental'),
-                row.experimental.map((id) => `<span class="mm-pill">${esc(id)}</span>`).join(' '),
+                row.experimental.map((id) => `<span class="mm-pill" title="${esc(experimentalText(id))}">${esc(id)}</span>`).join(' '),
             ]);
         }
         if (row.installedVersion) {
             facts.push([
                 t('已安装', 'Installed'),
-                esc(`v${row.installedVersion}${row.enabled ? t(' · 已启用', ' · enabled') : ''}`),
+                esc(`v${row.installedVersion}${row.enabled ? t(' · 已启用', ' · enabled') : t(' · 已停用', ' · disabled')}`),
             ]);
+        }
+        if (row.updatedAt) {
+            facts.push([t('更新日期', 'Updated'), esc(row.updatedAt)]);
         }
         const keyLabel = row.signature?.keyLabel
             ? `${row.signature.keyLabel}${row.signature.status ? ` · ${row.signature.status}` : ''}`
@@ -1100,7 +2038,13 @@ export default function activate(folium) {
             `<div class="mm-sheet-body">` +
             `<div class="mm-sheet-title">${esc(row.name)}<span class="mm-ver">v${esc(row.version)}</span>` +
             channelPill(row) +
+            `<span class="mm-pill">${esc(categoryLabel(row.category))}</span>` +
             (row.hasUpdate ? `<span class="mm-pill is-update">${esc(t('可更新', 'Update'))}</span>` : '') +
+            (row.installed && !row.hasUpdate
+                ? row.enabled
+                    ? `<span class="mm-pill is-enabled">${esc(t('已启用', 'Enabled'))}</span>`
+                    : `<span class="mm-pill is-disabled">${esc(t('已停用', 'Disabled'))}</span>`
+                : '') +
             `</div>` +
             `<div class="mm-sheet-meta">${meta.join('')}</div>` +
             (links.length > 0 ? `<div class="mm-linkrow">${links.join('')}</div>` : '') +
@@ -1117,11 +2061,6 @@ export default function activate(folium) {
         return error + sheetActionHtml(row);
     };
 
-    /*
-     * 6 行之外才给「展开」。以前是比像素高度，pre-wrap 下的末尾换行、亚像素行高都会
-     * 让「全文高度」比「可见高度」大一点点，于是明明显示全了还挂着展开。
-     * 现在换成数行：去掉 clamp 量全文高度，除以行高，超过 6 行才显示按钮。
-     */
     const measureDesc = (row) => {
         const desc = sheetScroll?.querySelector('[data-desc]');
         const button = sheetScroll?.querySelector('.mm-expand');
@@ -1135,7 +2074,7 @@ export default function activate(folium) {
         const full = desc.scrollHeight;
         desc.classList.add('is-clamp');
         if (!clamped) {
-            button.hidden = true; // 还没排过版，先别给
+            button.hidden = true;
             return;
         }
         const lineHeight = parseFloat(window.getComputedStyle(desc).lineHeight) || 22;
@@ -1162,14 +2101,12 @@ export default function activate(folium) {
         if (!sheetWrap) return;
         const alreadyOpen = !sheetWrap.hidden && sheetWrap.classList.contains('is-open');
         state.detailId = id;
-        state.expanded.delete(id); // 每次打开都从折叠开始
+        state.expanded.delete(id);
         if (!alreadyOpen) {
-            // 先把 hidden 摘掉再画内容：paintSheet 在 hidden 时会直接返回，
-            // 顺序反了就会开出一张空卡片。
             sheetWrap.hidden = false;
-            root?.classList.add('is-sheet-open'); // 锁住下面列表的滚动条
+            root?.classList.add('is-sheet-open');
             measureSafeBottom();
-            void sheetWrap.offsetWidth; // 让 translateY(103%) 先落地，动画才会真的从下面滑上来
+            void sheetWrap.offsetWidth;
         }
         paintSheet();
         sheetScroll.scrollTop = 0;
@@ -1220,7 +2157,6 @@ export default function activate(folium) {
         applyLightboxTransform();
     };
 
-    // 放大后允许平移，但别让图被拖出视野太多。
     const clampLightboxPan = () => {
         const image = lbImage();
         if (!image) return;
@@ -1238,7 +2174,6 @@ export default function activate(folium) {
         const factor = Math.exp(-event.deltaY * 0.0016);
         const next = Math.min(5, Math.max(1, lbScale * factor));
         if (Math.abs(next - lbScale) < 0.0005) return;
-        // 以指针为锚点缩放：指针底下的那一点不许跑。
         const rect = image.getBoundingClientRect();
         const dx = event.clientX - (rect.left + rect.width / 2);
         const dy = event.clientY - (rect.top + rect.height / 2);
@@ -1317,19 +2252,23 @@ export default function activate(folium) {
         resetLightboxZoom();
     };
 
+    /* ----------------------------------------------------------- 顶部状态与整页绘制 */
+
     const headMetaHtml = () => {
         const catalog = state.catalog;
-        const installedCount = state.installed.size;
-        const updateCount = rows().filter((row) => row.hasUpdate).length;
+        const allRows = rows();
+        const installedRows = allRows.filter((row) => row.installed);
+        const enabledCount = installedRows.filter((row) => row.enabled).length;
+        const updateCount = installedRows.filter((row) => row.hasUpdate).length;
         const pieces = [];
 
         if (catalog) {
             const where = catalog.source === 'network'
                 ? t('刚刚从官方站读取', 'fetched from the official site')
                 : t(`缓存于 ${relativeTime(catalog.fetchedAt)}`, `cached ${relativeTime(catalog.fetchedAt)}`);
-            pieces.push(`<span>${esc(t(`共 ${catalog.mods.length} 个模组 · ${where}`, `${catalog.mods.length} mods · ${where}`))}</span>`);
+            pieces.push(`<span>${esc(t(`共 ${allRows.length} 个模组 · ${where}`, `${allRows.length} mods · ${where}`))}</span>`);
         }
-        pieces.push(`<span>${esc(t(`已装 ${installedCount} 个`, `${installedCount} installed`))}</span>`);
+        pieces.push(`<span>${esc(t(`已装 ${installedRows.length} 个（已启用 ${enabledCount}）`, `${installedRows.length} installed (${enabledCount} enabled)`))}</span>`);
         if (updateCount > 0) {
             pieces.push(`<span style="color:var(--mm-ink)">${esc(t(`${updateCount} 个可更新`, `${updateCount} updates`))}</span>`);
         }
@@ -1340,44 +2279,72 @@ export default function activate(folium) {
         return pieces.join('');
     };
 
+    const syncToolbarControls = () => {
+        const allRows = rows();
+        const installedCount = allRows.filter((row) => row.installed).length;
+        const enabledCount = allRows.filter((row) => row.installed && row.enabled).length;
+        const disabledCount = installedCount - enabledCount;
+        const updateCount = allRows.filter((row) => row.hasUpdate).length;
+
+        if (headActions) {
+            const batchBtn = headActions.querySelector('[data-act="toggle-batch"]');
+            if (batchBtn) {
+                batchBtn.classList.toggle('is-active', state.batchMode);
+                batchBtn.disabled = Boolean(state.batchRun);
+            }
+            const refreshBtn = headActions.querySelector('[data-act="refresh"]');
+            if (refreshBtn) refreshBtn.disabled = state.loading || Boolean(state.batchRun);
+            headActions.querySelectorAll('[data-view]').forEach((button) => {
+                button.classList.toggle('is-on', button.dataset.view === state.view);
+            });
+        }
+
+        if (toolbar) {
+            const counts = {
+                all: null,
+                installed: installedCount,
+                enabled: enabledCount,
+                disabled: disabledCount,
+                updates: updateCount,
+            };
+            toolbar.querySelectorAll('[data-status-filter]').forEach((element) => {
+                const key = element.dataset.statusFilter;
+                element.classList.toggle('is-on', key === state.statusFilter);
+                const badge = element.querySelector('b');
+                if (badge && counts[key] !== null) {
+                    badge.textContent = counts[key] > 0 ? String(counts[key]) : '';
+                }
+            });
+            const input = toolbar.querySelector('input[data-search]');
+            if (input && input.value !== state.query) input.value = state.query;
+            const clearBtn = toolbar.querySelector('[data-act="clear-search"]');
+            if (clearBtn) clearBtn.hidden = !state.query;
+            const originSelect = toolbar.querySelector('select[data-origin-select]');
+            if (originSelect && originSelect.value !== state.originFilter) originSelect.value = state.originFilter;
+            const sortSelect = toolbar.querySelector('select[data-sort-select]');
+            if (sortSelect && sortSelect.value !== state.sort) sortSelect.value = state.sort;
+        }
+    };
+
     const paint = () => {
         if (!root || !body) return;
-        // 重画列表时把滚动位置带上：innerHTML 一换，列表就会跳回顶部，
-        // 安装进度一变就跳一下，看着像画面在抽。
         const keepTop = body.scrollTop;
+        root.classList.toggle('is-batch', state.batchMode);
         if (headMeta) headMeta.innerHTML = headMetaHtml();
+        syncToolbarControls();
         body.innerHTML = listHtml();
         body.scrollTop = keepTop;
         bindThumbs(body);
-        applyFilter();
-        if (toolbar) {
-            toolbar.querySelectorAll('[data-filter]').forEach((element) => {
-                element.classList.toggle('is-on', element.dataset.filter === state.filter);
-            });
-            const input = toolbar.querySelector('input[data-search]');
-            if (input && input.value !== state.query) {
-                input.value = state.query;
-            }
-            const refreshButton = toolbar.querySelector('[data-act="refresh"]');
-            if (refreshButton) {
-                refreshButton.disabled = state.loading;
-            }
-        }
-        // 详情开着时一起刷新：安装进度、启用状态、可更新标记都会在这里变。
+        applyFilter({ updateCategories: true });
+        paintBatchBar();
         paintSheet();
     };
 
-    /*
-     * 封面按需加载：市场上六十多个模组，一次性把六十多张 jpg 全拉下来，首屏被图片挤爆。
-     * 卡片先只带 data-src；进入「视口 + 下面两行」这个范围才补 src，解码完再淡入。
-     * 两条路都能触发：IntersectionObserver（常态，便宜）和一次手动的矩形比对
-     * （挂载后、滚动时）。后者是兜底——某些环境里 IO 的回调会拖到很晚才来。
-     */
+    /* ----------------------------------------------------------- 封面按需加载 */
+
     let thumbObserver = null;
     const thumbPending = new Set();
     let thumbFrame = 0;
-    // 已经出现在屏幕上的封面 URL。列表重画（搜索、装完刷新）时直接按「已就绪」处理，
-    // 不然每敲一个字所有封面都要重新淡入一次，看着像在闪。
     const loadedThumbs = new Set();
 
     const thumbUrl = (image) => image.dataset.src || image.getAttribute('src') || '';
@@ -1395,21 +2362,21 @@ export default function activate(folium) {
         const view = body.getBoundingClientRect();
         if (!view.height) return;
         const top = view.top - 160;
-        const bottom = view.bottom + 580; // 约两行卡片
+        const bottom = view.bottom + 580;
         Array.from(thumbPending).forEach((image) => {
             if (!image.isConnected) {
                 thumbPending.delete(image);
                 return;
             }
             const rect = image.getBoundingClientRect();
+            if (rect.height === 0 && rect.width === 0) return;
             if (rect.bottom < top || rect.top > bottom) return;
             loadThumb(image);
         });
     };
 
-    /* 浮层滚动条：只画不占位。滚的时候亮一下，停手 0.9 秒淡出。 */
     const syncScrollbar = () => {
-        if (!body || !scrollbarEl) return;
+        if (!body || !scrollbarEl) return false;
         const thumb = scrollbarEl.firstElementChild;
         const viewH = body.clientHeight;
         const contentH = body.scrollHeight;
@@ -1428,7 +2395,7 @@ export default function activate(folium) {
 
     const flashScrollbar = () => {
         if (!scrollbarEl) return;
-        if (!syncScrollbar()) return; // 内容没超出，没必要亮
+        if (!syncScrollbar()) return;
         scrollbarEl.classList.add('is-on');
         window.clearTimeout(scrollHideTimer);
         scrollHideTimer = window.setTimeout(() => {
@@ -1441,7 +2408,6 @@ export default function activate(folium) {
         queueThumbCheck();
     };
 
-    // 用定时器而不是 rAF 做节流：窗口不在前台时 rAF 会被挂起，封面就再也不补了。
     const queueThumbCheck = () => {
         if (thumbFrame) return;
         thumbFrame = window.setTimeout(() => {
@@ -1486,7 +2452,6 @@ export default function activate(folium) {
                 image.classList.add('is-ready');
             };
             const broken = () => {
-                // 失败先静默重试一次（带 ?retry=1 绕开可能被缓存的失败），还不行才换成 ♪
                 if (image.dataset.retried !== '1' && thumbUrl(image)) {
                     image.dataset.retried = '1';
                     image.classList.remove('is-ready');
@@ -1513,7 +2478,6 @@ export default function activate(folium) {
                 return;
             }
             if (loadedThumbs.has(thumbUrl(image))) {
-                // 这张图之前就加载过：直接把 src 补上并立刻显示，不再走淡入
                 settle();
                 image.classList.add('is-ready');
                 if (!image.getAttribute('src') && image.dataset.src) image.setAttribute('src', image.dataset.src);
@@ -1531,15 +2495,11 @@ export default function activate(folium) {
             }
         });
 
-        // 先按矩形算一遍：首屏和下面两行立刻开始下载，不等 IO 的回调。
         loadThumbsInView();
     };
 
-    /*
-     * 播放器的进度条浮在页面底部，悬停还会从 85 长到 130 那种高度，正好压住安装按钮
-     * 和列表最后一行。宿主给进度条打了 data-folium-part="progress.root"，顺着它往上
-     * 找到还贴着底部的那层容器，把它的高度换成底部安全区。
-     */
+    /* ----------------------------------------------------------- 底部安全区 */
+
     let safeBottom = 0;
 
     const measureSafeBottom = () => {
@@ -1571,11 +2531,8 @@ export default function activate(folium) {
             node = parent;
         }
 
-        // 悬停展开后还会更高，按 1.5 倍留：宁可在进度条后面多留一点，也别再压住按钮。
         const collapsed = Math.max(0, rect.bottom - top);
         const next = Math.min(240, Math.round(collapsed * 1.5) + 10);
-        // 记住历史最大值（避免悬停展开时数值来回跳），但每次都要确认当前这个节点上
-        // 真的写进去了——页面被宿主重挂载时是新的 root，旧的 CSS 变量不会跟过来。
         if (next > safeBottom) safeBottom = next;
         const cssValue = `${safeBottom}px`;
         if (root.style.getPropertyValue('--mm-safe-bottom') !== cssValue) {
@@ -1583,23 +2540,205 @@ export default function activate(folium) {
         }
     };
 
-    /*
-     * 点击统一走这里：面板、列表、详情卡片、放大层全挂在 root 里，一个监听器就够。
-     * 命中 data-act 的按动作走；没命中的看看是不是点在某张卡片上（整卡可点）。
-     */
+    /* ----------------------------------------------------------- 交互分发 */
+
+    const toggleCardSelected = (id) => {
+        if (!id || id === SELF_MOD_ID) {
+            if (id === SELF_MOD_ID) {
+                toast(t('批量操作会自动跳过「模组市场」自身。', 'Mod Market itself is excluded from batch selection.'), 'info');
+            }
+            return;
+        }
+        if (state.selected.has(id)) state.selected.delete(id);
+        else state.selected.add(id);
+
+        const escapedId = typeof window.CSS?.escape === 'function' ? window.CSS.escape(id) : id;
+        const card = body?.querySelector(`[data-card="${escapedId}"]`);
+        if (card) card.classList.toggle('is-selected', state.selected.has(id));
+        paintBatchBar();
+    };
+
+    const syncSelectedCardClasses = () => {
+        if (!body) return;
+        body.querySelectorAll('[data-card]').forEach((card) => {
+            const id = card.dataset.card;
+            card.classList.toggle('is-selected', Boolean(state.batchMode && id && state.selected.has(id)));
+        });
+    };
+
     const dispatch = (event) => {
         const node = event.target instanceof Element ? event.target : null;
         if (!node) return;
 
+        // 点在分类面板外时顺手关掉「更多」悬浮面板
+        if (state.catPopOpen && !node.closest('.mm-cat-pop') && !node.closest('[data-act="cat-more"]')) {
+            closeCatPop();
+        }
+
+        // 顶部固定分类栏（含「更多」面板）切换
+        const catBtn = node.closest('[data-cat]');
+        if (catBtn && catbar?.contains(catBtn)) {
+            const nextCat = catBtn.dataset.cat || 'all';
+            state.category = nextCat;
+            closeCatPop();
+            if (body) body.scrollTop = 0;
+            applyFilter({ updateCategories: true });
+            return;
+        }
+
+        // 视图模式切换（网格 / 列表）
+        const viewBtn = node.closest('[data-view]');
+        if (viewBtn) {
+            const nextView = viewBtn.dataset.view === 'list' ? 'list' : 'grid';
+            if (nextView !== state.view) {
+                state.view = nextView;
+                saveUiPrefs({ view: state.view });
+                paint();
+            }
+            return;
+        }
+
+        // 状态筛选胶囊（全部 / 已安装 / 已启用 / 已停用 / 可更新）
+        const statusChip = node.closest('[data-status-filter]');
+        if (statusChip) {
+            state.statusFilter = statusChip.dataset.statusFilter || 'all';
+            syncToolbarControls();
+            if (body) body.scrollTop = 0;
+            applyFilter({ updateCategories: true });
+            return;
+        }
+
         const actEl = node.closest('[data-act]');
         if (!actEl) {
             const card = node.closest('[data-card]');
-            if (card?.dataset.card) openSheet(card.dataset.card);
+            if (card?.dataset.card) {
+                if (state.batchMode && !state.batchRun) {
+                    toggleCardSelected(card.dataset.card);
+                } else {
+                    openSheet(card.dataset.card);
+                }
+            }
             return;
         }
 
         const action = actEl.dataset.act;
         const id = actEl.dataset.id;
+
+        if (action === 'cat-more') {
+            state.catPopOpen = !state.catPopOpen;
+            if (catPop) {
+                if (state.catPopOpen) {
+                    renderCatPop(computeCategoryStats());
+                    catPop.hidden = false;
+                } else {
+                    catPop.hidden = true;
+                }
+            }
+            catMoreBtn?.classList.toggle('is-open', state.catPopOpen);
+            catMoreBtn?.setAttribute('aria-expanded', state.catPopOpen ? 'true' : 'false');
+            return;
+        }
+        if (action === 'cat-pop-mode') {
+            state.catPopAll = !state.catPopAll;
+            renderCatPop(computeCategoryStats());
+            return;
+        }
+        if (action === 'clear-search') {
+            state.query = '';
+            const input = toolbar?.querySelector('input[data-search]');
+            if (input) {
+                input.value = '';
+                input.focus();
+            }
+            syncToolbarControls();
+            applyFilter({ updateCategories: true });
+            return;
+        }
+        if (action === 'toggle-batch') {
+            if (state.batchRun) return;
+            state.batchMode = !state.batchMode;
+            if (!state.batchMode) state.selected.clear();
+            paint();
+            return;
+        }
+        if (action === 'sel-all-visible') {
+            const visible = visibleRows().filter((row) => !row.isSelf);
+            const allChecked = visible.length > 0 && visible.every((row) => state.selected.has(row.id));
+            if (allChecked) {
+                visible.forEach((row) => state.selected.delete(row.id));
+            } else {
+                visible.forEach((row) => state.selected.add(row.id));
+            }
+            syncSelectedCardClasses();
+            paintBatchBar();
+            return;
+        }
+        if (action === 'sel-installed') {
+            state.selected.clear();
+            visibleRows().forEach((row) => {
+                if (row.installed && !row.isSelf) state.selected.add(row.id);
+            });
+            syncSelectedCardClasses();
+            paintBatchBar();
+            return;
+        }
+        if (action === 'sel-enabled') {
+            state.selected.clear();
+            visibleRows().forEach((row) => {
+                if (row.installed && row.enabled && !row.isSelf) state.selected.add(row.id);
+            });
+            syncSelectedCardClasses();
+            paintBatchBar();
+            return;
+        }
+        if (action === 'sel-clear') {
+            state.selected.clear();
+            syncSelectedCardClasses();
+            paintBatchBar();
+            return;
+        }
+        if (action === 'batch-disable') {
+            const bt = batchTargets();
+            if (bt.disableTargets.length > 0) void runBatch('disable', bt.disableTargets);
+            return;
+        }
+        if (action === 'batch-enable') {
+            const bt = batchTargets();
+            if (bt.enableTargets.length > 0) void runBatch('enable', bt.enableTargets);
+            return;
+        }
+        if (action === 'batch-update') {
+            const bt = batchTargets();
+            if (bt.updateTargets.length > 0) void runBatch('update', bt.updateTargets);
+            return;
+        }
+        if (action === 'batch-install') {
+            const bt = batchTargets();
+            if (bt.installTargets.length > 0) void runBatch('install', bt.installTargets);
+            return;
+        }
+        if (action === 'batch-uninstall') {
+            const bt = batchTargets();
+            if (bt.uninstallTargets.length > 0) openUninstallConfirm(bt);
+            return;
+        }
+        if (action === 'confirm-cancel') {
+            closeUninstallConfirm();
+            return;
+        }
+        if (action === 'confirm-uninstall-go') {
+            const targets = state.confirmUninstall?.targets ?? [];
+            closeUninstallConfirm();
+            if (targets.length > 0) void runBatch('uninstall', targets);
+            return;
+        }
+        if (action === 'batch-stop') {
+            if (state.batchRun) {
+                state.batchRun.cancelled = true;
+                paintBatchBar();
+            }
+            return;
+        }
 
         if (action === 'sheet-close') {
             closeSheet();
@@ -1607,10 +2746,10 @@ export default function activate(folium) {
         }
         if (action === 'lightbox-close') {
             if (lightbox?.dataset.suppressClick === '1') {
-                delete lightbox.dataset.suppressClick; // 刚拖完，这一下是拖动的收尾
+                delete lightbox.dataset.suppressClick;
                 return;
             }
-            if (node.tagName === 'IMG') return; // 点图片是缩放/拖动，不关
+            if (node.tagName === 'IMG') return;
             closeLightbox();
             return;
         }
@@ -1645,27 +2784,19 @@ export default function activate(folium) {
             void updateAll();
             return;
         }
-        if ((action === 'install' || action === 'enable') && id) {
+        if ((action === 'install' || action === 'enable' || action === 'disable' || action === 'uninstall') && id) {
             const row = rows().find((entry) => entry.id === id);
             if (!row) return;
             if (action === 'install') void install(row);
-            else void enableOnly(row);
+            else if (action === 'enable') void toggleSingle(row, true);
+            else if (action === 'disable') void toggleSingle(row, false);
+            else if (action === 'uninstall') void uninstallSingle(row);
         }
     };
 
-    const onToolbarClick = (event) => {
-        const chip = event.target instanceof Element ? event.target.closest('[data-filter]') : null;
-        if (chip) {
-            state.filter = chip.dataset.filter || 'all';
-            toolbar.querySelectorAll('[data-filter]').forEach((element) => {
-                element.classList.toggle('is-on', element.dataset.filter === state.filter);
-            });
-            applyFilter();
-        }
-    };
+    /* ----------------------------------------------------------- 构建页面骨架 */
 
     const buildDom = (container, ctx) => {
-        // 宿主重载模组时可能先挂新的再卸旧的：先把上一次留下的面板摘掉，避免叠两份。
         try {
             container.querySelectorAll('[data-mm-root]').forEach((node) => node.remove());
         } catch (_) {}
@@ -1681,48 +2812,86 @@ export default function activate(folium) {
         head.className = 'mm-head';
         head.innerHTML =
             `<div class="mm-title">${esc(t('模组市场', 'Mod market'))}<small>${esc(
-                t('官方站的全部模组，点安装就不用再走浏览器', 'Every mod from the official market, installable in place')
+                t('全部分类顶部固定，已安装模组归入对应分类，支持批量启停与卸载', 'Pinned categories with installed mods & batch management')
             )}</small></div>` +
             `<div class="mm-head-actions">` +
+            `<div class="mm-seg" role="group" aria-label="${esc(t('切换视图', 'Switch view'))}">` +
+            `<button type="button" data-view="grid" class="${state.view === 'grid' ? 'is-on' : ''}" title="${esc(t('网格视图', 'Grid view'))}">${SVG_GRID}</button>` +
+            `<button type="button" data-view="list" class="${state.view === 'list' ? 'is-on' : ''}" title="${esc(t('紧凑列表视图', 'List view'))}">${SVG_LIST}</button>` +
+            `</div>` +
+            `<button type="button" class="mm-btn is-small${state.batchMode ? ' is-active' : ''}" data-act="toggle-batch" title="${esc(t('批量卸载、停用、启用与更新', 'Batch uninstall, disable, enable & update'))}">${SVG_CHECK_BOX}${esc(t('批量管理', 'Batch'))}</button>` +
             `<button type="button" class="mm-btn is-small is-ghost" data-act="refresh" title="${esc(t('刷新市场', 'Refresh'))}">${SVG_REFRESH}${esc(t('刷新', 'Refresh'))}</button>` +
             `</div>` +
             `<div class="mm-meta"></div>`;
+        headMeta = head.querySelector('.mm-meta');
+        headActions = head.querySelector('.mm-head-actions');
+
+        // 顶部固定分类栏（位于搜索与内容区最上方，不随内容滚动）
+        catbar = document.createElement('nav');
+        catbar.className = 'mm-catbar';
+        catbar.setAttribute('aria-label', t('模组分类', 'Mod categories'));
+        catTrack = document.createElement('div');
+        catTrack.className = 'mm-catbar-track';
+        catMoreBtn = document.createElement('button');
+        catMoreBtn.type = 'button';
+        catMoreBtn.className = 'mm-cat-more';
+        catMoreBtn.dataset.act = 'cat-more';
+        catMoreBtn.hidden = true;
+        catMoreBtn.setAttribute('aria-expanded', 'false');
+        catMoreBtn.setAttribute('aria-haspopup', 'true');
+        catPop = document.createElement('div');
+        catPop.className = 'mm-cat-pop';
+        catPop.hidden = true;
+        catbar.append(catTrack, catMoreBtn, catPop);
 
         toolbar = document.createElement('div');
         toolbar.className = 'mm-toolbar';
         toolbar.innerHTML =
-            `<label class="mm-search">${SVG_SEARCH}<input type="search" data-search placeholder="${esc(
-                t('搜索名称、作者、说明', 'Search name, author, description')
-            )}" spellcheck="false"></label>` +
+            `<label class="mm-search"><span class="mm-search-ico">${SVG_SEARCH}</span><input type="search" data-search placeholder="${esc(
+                t('搜索名称、作者、分类、标签、说明', 'Search name, author, category, tags, description')
+            )}" spellcheck="false"><button type="button" class="mm-search-clear" data-act="clear-search" hidden aria-label="${esc(t('清空搜索', 'Clear search'))}">${SVG_CLOSE}</button></label>` +
             `<div class="mm-chips">` +
-            ['all', 'official', 'community', 'beta', 'installed']
-                .map((key) => {
-                    const label = {
-                        all: t('全部', 'All'),
-                        official: t('官方', 'Official'),
-                        community: t('社区', 'Community'),
-                        beta: 'Beta',
-                        installed: t('已安装', 'Installed'),
-                    }[key];
-                    return `<button type="button" class="mm-chip${state.filter === key ? ' is-on' : ''}" data-filter="${key}">${esc(label)}</button>`;
-                })
+            [
+                ['all', t('全部', 'All')],
+                ['installed', t('已安装', 'Installed')],
+                ['enabled', t('已启用', 'Enabled')],
+                ['disabled', t('已停用', 'Disabled')],
+                ['updates', t('可更新', 'Updates')],
+            ]
+                .map(([key, label]) =>
+                    `<button type="button" class="mm-chip${state.statusFilter === key ? ' is-on' : ''}" data-status-filter="${key}">${esc(label)}<b></b></button>`
+                )
                 .join('') +
+            `</div>` +
+            `<div class="mm-selects">` +
+            `<select class="mm-select" data-origin-select aria-label="${esc(t('来源筛选', 'Origin filter'))}">` +
+            `<option value="all">${esc(t('全部来源', 'All sources'))}</option>` +
+            `<option value="official">${esc(t('官方', 'Official'))}</option>` +
+            `<option value="community">${esc(t('社区', 'Community'))}</option>` +
+            `<option value="beta">Beta</option>` +
+            `<option value="local">${esc(t('本地', 'Local'))}</option>` +
+            `</select>` +
+            `<select class="mm-select" data-sort-select aria-label="${esc(t('排序方式', 'Sort by'))}">` +
+            `<option value="installed">${esc(t('已装优先', 'Installed first'))}</option>` +
+            `<option value="name">${esc(t('按名称', 'By name'))}</option>` +
+            `<option value="updated">${esc(t('最近更新', 'Recently updated'))}</option>` +
+            `</select>` +
             `</div>`;
+
+        batchBar = document.createElement('div');
+        batchBar.className = 'mm-batchbar';
+        batchBar.hidden = true;
 
         bodyWrap = document.createElement('div');
         bodyWrap.className = 'mm-body-wrap';
         body = document.createElement('div');
         body.className = 'mm-body';
-        // 滚动：补加载下两行封面 + 点亮浮层滚动条
         body.addEventListener('scroll', onBodyScroll, { passive: true });
         scrollbarEl = document.createElement('div');
         scrollbarEl.className = 'mm-sb';
         scrollbarEl.innerHTML = '<i></i>';
         bodyWrap.append(body, scrollbarEl);
 
-        headMeta = head.querySelector('.mm-meta');
-
-        // 详情：平时 hidden，openSheet 时才从下面滑上来；只有上面两个角是圆的。
         sheetWrap = document.createElement('div');
         sheetWrap.className = 'mm-sheet-wrap';
         sheetWrap.hidden = true;
@@ -1736,6 +2905,10 @@ export default function activate(folium) {
             `</section>`;
         sheetScroll = sheetWrap.querySelector('.mm-sheet-scroll');
         sheetFooter = sheetWrap.querySelector('.mm-sheet-footer');
+
+        confirmWrap = document.createElement('div');
+        confirmWrap.className = 'mm-confirm-wrap';
+        confirmWrap.hidden = true;
 
         lightbox = document.createElement('div');
         lightbox.className = 'mm-lightbox';
@@ -1751,7 +2924,7 @@ export default function activate(folium) {
         lightbox.addEventListener('pointercancel', onLightboxPointerUp);
         lightbox.addEventListener('dblclick', onLightboxDoubleClick);
 
-        root.append(style, head, toolbar, bodyWrap, sheetWrap, lightbox);
+        root.append(style, head, catbar, toolbar, batchBar, bodyWrap, sheetWrap, confirmWrap, lightbox);
         container.appendChild(root);
 
         const onKeyDown = (event) => {
@@ -1760,22 +2933,61 @@ export default function activate(folium) {
                 closeLightbox();
                 return;
             }
-            closeSheet();
+            if (confirmWrap && !confirmWrap.hidden) {
+                closeUninstallConfirm();
+                return;
+            }
+            if (state.catPopOpen) {
+                closeCatPop();
+                return;
+            }
+            if (sheetWrap && !sheetWrap.hidden) {
+                closeSheet();
+                return;
+            }
+            if (state.batchMode && !state.batchRun) {
+                state.batchMode = false;
+                state.selected.clear();
+                paint();
+            }
+        };
+
+        const onDocClick = (event) => {
+            if (!state.catPopOpen) return;
+            const target = event.target instanceof Node ? event.target : null;
+            if (!target || !root?.contains(target)) closeCatPop();
         };
 
         root.addEventListener('click', dispatch);
+        document.addEventListener('click', onDocClick);
         document.addEventListener('keydown', onKeyDown);
+
         let searchTimer = 0;
         toolbar.addEventListener('input', (event) => {
             const input = event.target;
             if (!(input instanceof HTMLInputElement) || input.dataset.search === undefined) return;
             state.query = input.value;
+            const clearBtn = toolbar?.querySelector('[data-act="clear-search"]');
+            if (clearBtn) clearBtn.hidden = !state.query;
             window.clearTimeout(searchTimer);
-            searchTimer = window.setTimeout(applyFilter, 140);
+            searchTimer = window.setTimeout(() => applyFilter({ updateCategories: true }), 140);
         });
-        toolbar.addEventListener('click', onToolbarClick);
 
-        // 主题：宿主可能给的是深色或浅色，颜色全部从 ctx.getTheme() 反推。
+        toolbar.addEventListener('change', (event) => {
+            const target = event.target;
+            if (!(target instanceof HTMLSelectElement)) return;
+            if (target.dataset.originSelect !== undefined) {
+                state.originFilter = target.value || 'all';
+                if (body) body.scrollTop = 0;
+                applyFilter({ updateCategories: true });
+            } else if (target.dataset.sortSelect !== undefined) {
+                state.sort = target.value || 'installed';
+                saveUiPrefs({ sort: state.sort });
+                paint();
+            }
+        });
+
+        // 主题同步（使用 Folium 2 规范的 ctx.onChange）
         const applyTheme = () => {
             if (!root) return;
             let theme = null;
@@ -1798,66 +3010,102 @@ export default function activate(folium) {
 
         let offTheme = () => {};
         try {
-            const subscribe = ctx?.onChange ?? ctx?.subscribe;
-            if (typeof subscribe === 'function') {
-                const handle = subscribe.call(ctx, applyTheme);
+            if (typeof ctx?.onChange === 'function') {
+                const handle = ctx.onChange(applyTheme);
                 offTheme = typeof handle === 'function' ? handle : () => {};
             }
         } catch (error) {
             warn(`主题订阅失败：${String(error?.message || error)}`);
         }
 
+        // 宿主模组状态变化时自动同步（例如在设置页启停/卸载了其他模组）
+        let offHostMods = () => {};
+        let hostSyncTimer = 0;
+        try {
+            const api = bridge();
+            if (typeof api?.onModsStateChanged === 'function') {
+                const unsub = api.onModsStateChanged(() => {
+                    if (state.batchRun || !state.mounted) return;
+                    window.clearTimeout(hostSyncTimer);
+                    hostSyncTimer = window.setTimeout(() => {
+                        if (!state.batchRun && state.mounted) void refresh({ force: false, quiet: true });
+                    }, 260);
+                });
+                if (typeof unsub === 'function') offHostMods = unsub;
+            }
+        } catch (_) {}
+
+        let catResizeTimer = 0;
+        const scheduleCatLayout = () => {
+            window.clearTimeout(catResizeTimer);
+            catResizeTimer = window.setTimeout(() => layoutCatbar(), 40);
+        };
+
         const onResize = () => {
             measureSafeBottom();
+            scheduleCatLayout();
             queueThumbCheck();
         };
         window.addEventListener('resize', onResize);
 
-        /*
-         * 这块页面是播放器里的一个页签，切走不会销毁、切回来也不会重新挂载。
-         * 只在挂载时量一次的话，第二次进来时进度条可能还没布局好，安全区就永远停在 0。
-         * 所以补三路：常驻低频轮询、元素尺寸变化、页面重新可见。
-         */
         const safeTimer = window.setInterval(measureSafeBottom, 1200);
         let safeObserver = null;
         if (typeof ResizeObserver === 'function') {
             try {
-                safeObserver = new ResizeObserver(() => measureSafeBottom());
+                safeObserver = new ResizeObserver(() => {
+                    measureSafeBottom();
+                    scheduleCatLayout();
+                });
                 safeObserver.observe(root);
+                if (catbar) safeObserver.observe(catbar);
             } catch (_) {
                 safeObserver = null;
             }
         }
         const onVisible = () => {
             if (document.visibilityState !== 'visible') return;
-            window.setTimeout(measureSafeBottom, 60);
-            window.setTimeout(queueThumbCheck, 60);
+            window.setTimeout(() => {
+                measureSafeBottom();
+                layoutCatbar();
+                queueThumbCheck();
+            }, 60);
         };
         document.addEventListener('visibilitychange', onVisible);
 
         const settings = readSettings();
-        paint(); // 先落一个骨架，别让页面空白
+        paint();
         void refresh({ force: settings.autoCheck });
 
-        // 宿主可能比我们晚渲染进度条，隔几拍再量两次。
         const raf = typeof requestAnimationFrame === 'function'
             ? requestAnimationFrame
             : (callback) => window.setTimeout(callback, 16);
-        raf(() => measureSafeBottom());
-        window.setTimeout(measureSafeBottom, 350);
+        raf(() => {
+            measureSafeBottom();
+            layoutCatbar();
+        });
+        window.setTimeout(() => {
+            measureSafeBottom();
+            layoutCatbar();
+        }, 350);
         window.setTimeout(measureSafeBottom, 1200);
 
         return () => {
             try {
                 offTheme();
             } catch (_) {}
+            try {
+                offHostMods();
+            } catch (_) {}
+            window.clearTimeout(hostSyncTimer);
+            window.clearTimeout(catResizeTimer);
+            window.clearTimeout(searchTimer);
+            document.removeEventListener('click', onDocClick);
             document.removeEventListener('keydown', onKeyDown);
             document.removeEventListener('visibilitychange', onVisible);
             window.removeEventListener('resize', onResize);
             window.clearInterval(safeTimer);
             safeObserver?.disconnect();
             root?.removeEventListener('click', dispatch);
-            toolbar?.removeEventListener('click', onToolbarClick);
             body?.removeEventListener('scroll', onBodyScroll);
             if (scrollHideTimer) window.clearTimeout(scrollHideTimer);
             if (thumbFrame) window.clearTimeout(thumbFrame);
@@ -1870,14 +3118,23 @@ export default function activate(folium) {
             body = null;
             bodyWrap = null;
             scrollbarEl = null;
-            toolbar = null;
             headMeta = null;
+            headActions = null;
+            catbar = null;
+            catTrack = null;
+            catMoreBtn = null;
+            catPop = null;
+            toolbar = null;
+            batchBar = null;
             sheetWrap = null;
             sheetScroll = null;
             sheetFooter = null;
+            confirmWrap = null;
             lightbox = null;
             state.mounted = false;
             state.detailId = null;
+            state.catPopOpen = false;
+            state.confirmUninstall = null;
             state.expanded.clear();
         };
     };
@@ -1904,7 +3161,6 @@ export default function activate(folium) {
                 })
             );
         } else if (folium.registries?.playerPanelTabs?.register) {
-            // 老宿主没有首页标签页时退到播放器侧栏，至少还能用。
             handles.push(
                 folium.registries.playerPanelTabs.register({
                     id: 'market',
@@ -1923,7 +3179,7 @@ export default function activate(folium) {
             folium.registries?.commands?.register?.({
                 id: 'open-market',
                 label: L('打开模组市场', 'Open the mod market'),
-                description: L('浏览官方模组市场，一键安装与更新模组', 'Browse the official mod market and install or update mods'),
+                description: L('浏览官方模组市场，按分类查找并一键安装、启停、批量卸载模组', 'Browse the mod market by category with batch manage actions'),
                 run: () => {
                     try {
                         folium.ui.openHomeTab('market');
@@ -1939,7 +3195,6 @@ export default function activate(folium) {
         warn(`命令注册失败：${String(error?.message || error)}`);
     }
 
-    // 模组被停用 / 热重载时把注册项一个个还回去。
     return () => {
         handles.forEach((handle) => {
             try {

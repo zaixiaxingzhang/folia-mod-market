@@ -2,13 +2,12 @@
 //
 // 为什么下载和解压在 Node 侧：渲染端拿不到任意磁盘路径，而「下载 → 装进 mods 目录」
 // 需要落盘。于是这里负责三件渲染端做不了的事：
-//   1. 拉官方市场的 catalog.json（带 ETag 与本地缓存，断网时退回缓存）；
+//   1. 拉官方市场的 catalog.json（带 ETag 与本地缓存，断网时退回缓存，并保留官方分类元数据）；
 //   2. 把 .zip 下到本模组的缓存目录，并且**先核对 SHA-256**（catalog 里写的是文件哈希）
 //      再交给宿主安装器——哈希不对的包不会被写进 mods；
-//   3. 扫 userData/mods 下每个模组的 mod.json，把已装版本报给界面，用来算「可更新」。
+//   3. 扫 userData/mods 下每个模组的 mod.json，把已装版本、简介、权限与分类报给界面。
 //
-// 真正的解压 / 暂存 / 原子替换交给宿主自己的 installModFromZip（folia-mods:install-zip）：
-// 它已经做了 zip-slip 防护、体积上限、暂存目录校验和失败回滚，重写一遍只会更差。
+// 真正的解压 / 暂存 / 原子替换、停用与移入回收站卸载都交给宿主自己的桥接接口：
 // 本文件不写 mods 目录、不删任何模组、不碰 mod-system.json。
 
 'use strict';
@@ -29,6 +28,22 @@ const DOWNLOAD_TIMEOUT_MS = 120000;
 // catalog 的 Cache-Control 是 300 秒，本地缓存比它稍长一点，避免每次开面板都打一次网。
 const LOCAL_TTL_MS = 10 * 60 * 1000;
 const MOD_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+
+// 官方目录未携带 categories 字段时的兜底分类顺序（与 folium-compound v3 一致）。
+const DEFAULT_CATEGORIES = [
+    { id: 'visualizer', label: { 'zh-CN': '歌词动画', en: 'Lyric visualizers' } },
+    { id: 'lyrics', label: { 'zh-CN': '歌词显示', en: 'Lyrics display' } },
+    { id: 'playback', label: { 'zh-CN': '播放与队列', en: 'Playback & queue' } },
+    { id: 'audio', label: { 'zh-CN': '音效', en: 'Sound' } },
+    { id: 'interface', label: { 'zh-CN': '界面与交互', en: 'Interface' } },
+    { id: 'background', label: { 'zh-CN': '背景与壁纸', en: 'Backgrounds' } },
+    { id: 'system', label: { 'zh-CN': '系统集成', en: 'System integration' } },
+    { id: 'data', label: { 'zh-CN': '数据与统计', en: 'Data & stats' } },
+    { id: 'ai', label: { 'zh-CN': 'AI', en: 'AI tools' } },
+    { id: 'sample', label: { 'zh-CN': '开发样例', en: 'Samples' } },
+    { id: 'source', label: { 'zh-CN': '音源', en: 'Music sources' } },
+    { id: 'other', label: { 'zh-CN': '其他', en: 'Other' } },
+];
 
 const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
@@ -83,6 +98,50 @@ const resolveDownloadUrl = (raw) => {
     return url.toString();
 };
 
+const normalizeCategory = (entry) => {
+    if (!isObject(entry) || typeof entry.id !== 'string' || !entry.id.trim()) {
+        return null;
+    }
+    const id = entry.id.trim();
+    const label = isObject(entry.label) ? entry.label : {};
+    return {
+        id,
+        label: {
+            'zh-CN': typeof label['zh-CN'] === 'string' && label['zh-CN'].trim() ? label['zh-CN'].trim() : id,
+            en: typeof label.en === 'string' && label.en.trim() ? label.en.trim() : id,
+        },
+    };
+};
+
+const normalizeCategories = (raw) => {
+    if (!Array.isArray(raw) || raw.length === 0) {
+        return DEFAULT_CATEGORIES.map((entry) => ({ id: entry.id, label: { ...entry.label } }));
+    }
+    const seen = new Set();
+    const list = [];
+    for (const item of raw) {
+        const normalized = normalizeCategory(item);
+        if (!normalized || seen.has(normalized.id)) continue;
+        seen.add(normalized.id);
+        list.push(normalized);
+    }
+    if (!seen.has('other')) {
+        list.push({ id: 'other', label: { 'zh-CN': '其他', en: 'Other' } });
+    }
+    return list;
+};
+
+const normalizeOwners = (raw) => {
+    if (!Array.isArray(raw)) return [];
+    return raw
+        .map((owner) => {
+            if (typeof owner === 'string') return owner.trim();
+            if (isObject(owner) && typeof owner.login === 'string') return owner.login.trim();
+            return '';
+        })
+        .filter(Boolean);
+};
+
 const normalizeEntry = (entry) => {
     if (!isObject(entry) || !MOD_ID_PATTERN.test(String(entry.id ?? ''))) {
         return null;
@@ -101,6 +160,11 @@ const normalizeEntry = (entry) => {
         description: String(entry.description ?? ''),
         origin: entry.origin === 'official' ? 'official' : 'community',
         channel: entry.channel === 'beta' ? 'beta' : 'release',
+        kind: entry.kind === 'source' ? 'source' : 'standard',
+        category: typeof entry.category === 'string' && entry.category.trim() ? entry.category.trim() : 'other',
+        tags: Array.isArray(entry.tags) ? entry.tags.filter((tag) => typeof tag === 'string' && tag.trim()) : [],
+        addedAt: entry.addedAt ? String(entry.addedAt) : '',
+        updatedAt: entry.updatedAt ? String(entry.updatedAt) : '',
         keyLabel: entry.keyLabel ? String(entry.keyLabel) : '',
         keyId: entry.keyId ? String(entry.keyId) : '',
         signedAt: entry.signedAt ? String(entry.signedAt) : '',
@@ -111,8 +175,8 @@ const normalizeEntry = (entry) => {
         folia: entry.folia ? String(entry.folia) : null,
         hasMain: entry.hasMain === true,
         network: entry.hasMain === true,
-        owners: Array.isArray(entry.owners) ? entry.owners.filter((name) => typeof name === 'string') : [],
-        source: entry.source ? String(entry.source) : '',
+        owners: normalizeOwners(entry.owners),
+        source: entry.source ? String(entry.source) : (entry.repository ? String(entry.repository) : ''),
         path: entry.path ? String(entry.path) : '',
         download: {
             url,
@@ -174,6 +238,7 @@ module.exports = function activate(api) {
         version: Number(catalog.version) || 0,
         commit: catalog.commit ? String(catalog.commit) : '',
         repository: catalog.repository ? String(catalog.repository) : '',
+        categories: normalizeCategories(catalog.categories),
         mods: catalog.mods.map(normalizeEntry).filter(Boolean),
         ...extra,
     });
@@ -242,7 +307,7 @@ module.exports = function activate(api) {
                     error: code,
                 });
             }
-            return { ok: false, error: code, mods: [] };
+            return { ok: false, error: code, categories: normalizeCategories(null), mods: [] };
         } finally {
             clearTimeout(timer);
             untrack();
@@ -286,11 +351,20 @@ module.exports = function activate(api) {
                 if (!isObject(manifest) || !MOD_ID_PATTERN.test(String(manifest.id ?? ''))) {
                     return;
                 }
+                const isSource = Array.isArray(manifest.sources) && manifest.sources.length > 0;
                 mods.push({
                     id: String(manifest.id),
                     version: String(manifest.version ?? ''),
                     name: String(manifest.name ?? manifest.id),
                     author: manifest.author ? String(manifest.author) : '',
+                    description: manifest.description ? String(manifest.description) : '',
+                    category: typeof manifest.category === 'string' && manifest.category.trim() ? manifest.category.trim() : '',
+                    kind: isSource ? 'source' : 'standard',
+                    permissions: Array.isArray(manifest.permissions) ? manifest.permissions.filter((id) => typeof id === 'string') : [],
+                    experimental: Array.isArray(manifest.experimental) ? manifest.experimental.filter((id) => typeof id === 'string') : [],
+                    depends: Array.isArray(manifest.depends) ? manifest.depends.filter((id) => typeof id === 'string') : [],
+                    folia: manifest.folia ? String(manifest.folia) : null,
+                    repository: manifest.repository ? String(manifest.repository) : '',
                     preview: manifest.preview ? String(manifest.preview) : null,
                     folder: entry.name,
                     directory: root,
